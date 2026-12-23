@@ -112,6 +112,8 @@ export interface GitCommit {
     hash: string;
     author: string;
     date: string;
+    /** Commit time, for sorting: `date` is formatted as the user configured. */
+    timestamp?: number;
     message: string;
     diff: string;
     relevantRange?: { start: number; end: number };

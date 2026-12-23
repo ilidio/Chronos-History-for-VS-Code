@@ -4,21 +4,25 @@ import { HistoryStorage } from './storage';
 import { ChronosConfig, Snapshot } from './types';
 import { minimatch } from 'minimatch';
 import { AIService } from './ai/aiService';
+import { isSensitivePath } from './ai/promptSafety';
 import { GitService } from './git/gitService';
 import { GitIgnoreService } from './git/gitIgnoreService';
 import { isChronosTempPath } from './tempFiles';
+import { ExperimentState, baselineRecorder, discardExperiment, releaseExperiment } from './experiment';
+
+const EXPERIMENT_KEY = 'chronos.experiment';
 
 export class HistoryManager {
     private storage: HistoryStorage;
     private config: ChronosConfig;
     private statusBarItem: vscode.StatusBarItem;
-    private activeExperiment: { name: string, snapshotId: string, filePath: string } | null = null;
+    private activeExperiment: ExperimentState | null = null;
     private aiService: AIService;
     private gitService: GitService;
     private gitIgnoreService: GitIgnoreService; // Added private member
     private selectionTimeout: NodeJS.Timeout | null = null;
 
-    constructor(context: vscode.ExtensionContext, storage: HistoryStorage, gitService: GitService, gitIgnoreService: GitIgnoreService) { // Updated constructor
+    constructor(private context: vscode.ExtensionContext, storage: HistoryStorage, gitService: GitService, gitIgnoreService: GitIgnoreService) { // Updated constructor
         this.storage = storage;
         this.gitService = gitService;
         this.aiService = new AIService();
@@ -31,7 +35,12 @@ export class HistoryManager {
         vscode.workspace.onDidChangeConfiguration(e => {
             if (e.affectsConfiguration('chronos')) {
                 const oldRespectGitIgnore = this.config.respectGitIgnore;
+                const wasEnabled = this.config.enabled;
                 this.config = this.loadConfig();
+                // Turned on mid-session: what is already open gets its baseline.
+                if (this.config.enabled && !wasEnabled) {
+                    vscode.workspace.textDocuments.forEach(doc => this.onOpen(doc));
+                }
                 if (this.config.respectGitIgnore && !oldRespectGitIgnore) {
                     this.gitIgnoreService.refreshGitIgnorePatterns(true); // Force refresh if just enabled
                 } else if (!this.config.respectGitIgnore && oldRespectGitIgnore) {
@@ -40,9 +49,20 @@ export class HistoryManager {
             }
         });
 
-        if (this.config.enabled) {
-            this.activate(context);
-        }
+        // Listeners are registered even while disabled, and each checks the
+        // setting, so that turning it on needs no reload.
+        this.activate(context);
+
+        this.activeExperiment = context.workspaceState?.get<ExperimentState>(EXPERIMENT_KEY) ?? null;
+        this.updateStatusBar();
+        const recorder = baselineRecorder(storage, () => this.activeExperiment,
+            uri => this.isTrackable(uri) && !this.isExcluded(vscode.workspace.asRelativePath(uri, false), uri.fsPath),
+            () => this.persistExperiment());
+        context.subscriptions.push(...recorder);
+    }
+
+    private async persistExperiment() {
+        await this.context.workspaceState?.update(EXPERIMENT_KEY, this.activeExperiment ?? undefined);
     }
 
     private loadConfig(): ChronosConfig {
@@ -68,6 +88,7 @@ export class HistoryManager {
         );
 
         setTimeout(async () => {
+            if (!this.config.enabled) return;
             if (this.config.respectGitIgnore) {
                 this.gitIgnoreService.refreshGitIgnorePatterns(true); // Initial load if enabled
             }
@@ -79,7 +100,7 @@ export class HistoryManager {
     }
 
     private onSelectionChange(e: vscode.TextEditorSelectionChangeEvent) {
-        if (!this.config.trackSelectionHistory || e.selections.length === 0 || e.selections[0].isEmpty) return;
+        if (!this.config.enabled || !this.config.trackSelectionHistory || e.selections.length === 0 || e.selections[0].isEmpty) return;
         
         if (this.selectionTimeout) clearTimeout(this.selectionTimeout);
         
@@ -87,7 +108,7 @@ export class HistoryManager {
             const doc = e.textEditor.document;
             if (!this.isTrackable(doc.uri)) return;
             const relativePath = vscode.workspace.asRelativePath(doc.uri, false);
-            if (this.isExcluded(relativePath)) return;
+            if (await this.skips(doc.uri, relativePath)) return;
 
             const selection = e.selections[0];
             const text = doc.getText(selection);
@@ -150,10 +171,15 @@ export class HistoryManager {
         }
     }
 
+    /** Selection labels quote the file, so a credentials file's are not sent. */
+    private sendableLabel(snapshot: Snapshot): string {
+        return (!isSensitivePath(snapshot.filePath) && snapshot.label) || 'Modified';
+    }
+
     private async generateBriefingForSnapshots(snapshots: Snapshot[], title: string) {
         if (snapshots.length < 1) return;
 
-        const summaryData = snapshots.slice(0, 20).map(s => `- ${s.filePath}: ${s.label || 'Modified'}`).join('\n');
+        const summaryData = snapshots.slice(0, 20).map(s => `- ${s.filePath}: ${this.sendableLabel(s)}`).join('\n');
         
         const briefing = await this.aiService.generateDailyBriefing(summaryData);
         if (briefing) {
@@ -219,7 +245,7 @@ export class HistoryManager {
             title: "Generating Changelog Draft...",
             cancellable: false
         }, async () => {
-            const activityData = filtered.slice(0, 50).map(s => `- ${s.filePath}: ${s.label || 'Modified'}`).join('\n');
+            const activityData = filtered.slice(0, 50).map(s => `- ${s.filePath}: ${this.sendableLabel(s)}`).join('\n');
             const changelog = await this.aiService.generateChangelog(activityData);
             
             if (changelog) {
@@ -242,11 +268,24 @@ export class HistoryManager {
         
         const snapshot = await this.storage.saveSnapshot(editor.document, 'label', `Experiment Start: ${name}`);
         if (snapshot) {
+            const uri = editor.document.uri;
+            const start = await this.storage.preserveContent(
+                uri, new TextEncoder().encode(editor.document.getText()), 'Experiment baseline', true);
             this.activeExperiment = { 
                 name, 
                 snapshotId: snapshot.id, 
-                filePath: vscode.workspace.asRelativePath(editor.document.uri) 
+                filePath: vscode.workspace.asRelativePath(uri),
+                baselines: { [uri.fsPath]: { snapshotId: start.id, pinnedHere: start.pinnedHere } }
             };
+            // Unsaved work already there is what a discard returns to, not the disk.
+            for (const doc of vscode.workspace.textDocuments || []) {
+                if (!doc.isDirty || doc.uri.fsPath === uri.fsPath || !this.isTrackable(doc.uri)) continue;
+                if (await this.skips(doc.uri, vscode.workspace.asRelativePath(doc.uri, false))) continue;
+                const held = await this.storage.preserveContent(
+                    doc.uri, new TextEncoder().encode(doc.getText()), 'Experiment baseline', true);
+                this.activeExperiment.baselines[doc.uri.fsPath] = { snapshotId: held.id, pinnedHere: held.pinnedHere };
+            }
+            await this.persistExperiment();
             this.updateStatusBar();
             vscode.window.showInformationMessage(`Experiment "${name}" started.`);
         }
@@ -291,10 +330,18 @@ export class HistoryManager {
         }
 
         if (!keep) {
-            await vscode.commands.executeCommand('chronos.restoreSnapshot', this.activeExperiment.snapshotId, this.activeExperiment.filePath);
+            const failed = await discardExperiment(this.storage, this.activeExperiment);
+            await this.persistExperiment();
+            if (failed.length > 0) {
+                // Stays active, holding what is left to revert.
+                vscode.window.showErrorMessage(`Chronos: could not revert ${failed.join(', ')}. The experiment is still active.`);
+                return;
+            }
         }
         
+        await releaseExperiment(this.storage, this.activeExperiment);
         this.activeExperiment = null;
+        await this.persistExperiment();
         this.updateStatusBar();
     }
     
@@ -332,21 +379,24 @@ export class HistoryManager {
         return true;
     }
 
-    private isExcluded(path: string): boolean {
-        if (this.config.exclude.some(pattern => minimatch(path, pattern))) {
+    /** `exclude` globs are workspace-relative; .gitignore needs the full path. */
+    private isExcluded(relativePath: string, fullPath: string = relativePath): boolean {
+        if (this.config.exclude.some(pattern => minimatch(relativePath, pattern))) {
             return true;
         }
-        if (this.config.respectGitIgnore) {
-            this.gitIgnoreService.refreshGitIgnorePatterns(); // Ensure patterns are up-to-date
-            return this.gitIgnoreService.isPathIgnored(path);
-        }
-        return false;
+        return !!this.config.respectGitIgnore && this.gitIgnoreService.isPathIgnored(fullPath);
+    }
+
+    /** `isExcluded`, once the .gitignore rules it consults are loaded. */
+    private async skips(uri: vscode.Uri, relativePath: string): Promise<boolean> {
+        if (this.config.respectGitIgnore) await this.gitIgnoreService.refreshGitIgnorePatterns();
+        return this.isExcluded(relativePath, uri.fsPath);
     }
 
     private async onOpen(doc: vscode.TextDocument) {
-        if (!this.isTrackable(doc.uri)) return;
+        if (!this.config.enabled || !this.isTrackable(doc.uri)) return;
         const relativePath = vscode.workspace.asRelativePath(doc.uri, false);
-        if (this.isExcluded(relativePath)) return;
+        if (await this.skips(doc.uri, relativePath)) return;
 
         try {
             const history = await this.storage.getHistoryForFile(doc.uri);
@@ -359,12 +409,15 @@ export class HistoryManager {
     }
 
     private async onSave(doc: vscode.TextDocument) {
-        if (!this.isTrackable(doc.uri)) return;
+        if (doc.uri.fsPath.endsWith('.gitignore') && this.config.respectGitIgnore) {
+            await this.gitIgnoreService.refreshGitIgnorePatterns(true);
+        }
+        if (!this.config.enabled || !this.isTrackable(doc.uri)) return;
         const relativePath = vscode.workspace.asRelativePath(doc.uri, false);
-        if (this.isExcluded(relativePath)) return;
+        if (await this.skips(doc.uri, relativePath)) return;
 
         try {
-            let label = undefined;
+            let changes = '';
             let magnitude = { added: 0, deleted: 0 };
             
             const history = await this.storage.getHistoryForFile(doc.uri);
@@ -381,9 +434,7 @@ export class HistoryManager {
                     const diff = await this.gitService.getDiff(prevPath, doc.fileName);
                     if (diff && diff.trim().length > 0) {
                         magnitude = this.parseMagnitude(diff);
-                        if (this.aiService.isEnabled('smartSummaries')) {
-                            label = await this.aiService.summarizeDiff(diff);
-                        }
+                        changes = diff;
                     }
                 } catch (e) {
                     console.error('[HistoryManager] Could not diff against the previous snapshot:', e);
@@ -393,18 +444,33 @@ export class HistoryManager {
             const result = await this.storage.saveSnapshot(
                 doc,
                 'save',
-                label,
+                undefined,
                 undefined,
                 magnitude.added,
                 magnitude.deleted
             );
 
             if (result) {
-                const msg = label ? `Snapshot: ${label}` : `Snapshot: ${relativePath}`;
-                vscode.window.setStatusBarMessage(msg, 3000);
+                vscode.window.setStatusBarMessage(`Snapshot: ${relativePath}`, 3000);
+                if (changes && this.aiService.isEnabled('smartSummaries')) {
+                    // Not awaited: the content is recorded, and the label
+                    // follows whenever the network answers.
+                    void this.labelWithSummary(result.id, changes);
+                }
             }
         } catch (e) {
             console.error('[HistoryManager] Save failed:', e);
+        }
+    }
+
+    private async labelWithSummary(snapshotId: string, diff: string): Promise<void> {
+        try {
+            const label = await this.aiService.summarizeDiff(diff);
+            if (!label) return;
+            await this.storage.setLabel(snapshotId, label);
+            vscode.window.setStatusBarMessage(`Snapshot: ${label}`, 3000);
+        } catch (e) {
+            console.error('[HistoryManager] Could not label the snapshot:', e);
         }
     }
 
@@ -421,37 +487,59 @@ export class HistoryManager {
 
     public async generateCommitDraft(): Promise<string> {
         if (!vscode.workspace.workspaceFolders) return "";
-        const root = vscode.workspace.workspaceFolders[0].uri.fsPath;
+        const folder = vscode.workspace.workspaceFolders[0];
+        const root = folder.uri.fsPath;
         const lastCommitTime = await this.gitService.getLastCommitTimestamp(root);
-        
-        const history = await this.storage.getProjectHistory();
-        const recentSnapshots = history.filter(s => s.timestamp > lastCommitTime && s.eventType === 'save');
-        
-        if (recentSnapshots.length === 0) return "No changes since last commit.";
 
-        const files = new Set(recentSnapshots.map(s => s.filePath));
+        const history = await this.storage.getFolderHistory(folder.uri);
+        const files = new Set(history
+            .filter(s => s.timestamp > lastCommitTime && s.eventType === 'save' && !path.isAbsolute(s.filePath))
+            .map(s => s.filePath));
+
         let aggregateDiff = "";
-
         for (const file of files) {
-            const fileUri = vscode.Uri.file(path.join(root, file));
-            const fileHistory = recentSnapshots.filter(s => s.filePath === file);
-            if (fileHistory.length > 0) {
-                const oldestInSession = fileHistory[fileHistory.length - 1];
-                const startPath = (await this.storage.getSnapshotUri(oldestInSession, fileUri)).fsPath;
-                const currentPath = fileUri.fsPath;
-                const diff = await this.gitService.getDiff(startPath, currentPath);
-                aggregateDiff += `\nFile: ${file}\n${diff}\n`;
+            try {
+                const diff = await this.diffSinceCommit(root, file);
+                if (diff.trim()) aggregateDiff += `\nFile: ${file}\n${diff}\n`;
+            } catch (e) {
+                console.error(`[HistoryManager] Could not diff ${file}:`, e);
             }
         }
 
+        if (!aggregateDiff) return "No changes since last commit.";
         return await this.aiService.generateCommitMessage(aggregateDiff);
     }
 
-    public async semanticSearch(query: string): Promise<Snapshot[]> {
-        const snapshots = await this.storage.getProjectHistory();
+    /**
+     * A file's changes relative to the last commit. The oldest snapshot since
+     * then already contains the first edit, so it cannot be the baseline.
+     */
+    private async diffSinceCommit(root: string, file: string): Promise<string> {
+        const listed = async (args: string[]) => (await this.gitService.runGit(['ls-files', ...args, '--', file], root)).stdout.trim() !== '';
+        const fullPath = path.join(root, file);
+        const nullPath = process.platform === 'win32' ? 'NUL' : '/dev/null';
+
+        if (await listed([])) {
+            try {
+                return (await this.gitService.runGit(['-c', 'color.ui=false', 'diff', 'HEAD', '--', file], root)).stdout;
+            } catch (e) {
+                // No commit yet: everything is new.
+                return this.gitService.getDiff(nullPath, fullPath);
+            }
+        }
+        // Untracked and not ignored. Ignored files are left out.
+        if (await listed(['--others', '--exclude-standard'])) {
+            return this.gitService.getDiff(nullPath, fullPath);
+        }
+        return '';
+    }
+
+    /** `within` narrows the search to a list already on screen. */
+    public async semanticSearch(query: string, within?: Snapshot[]): Promise<Snapshot[]> {
+        const snapshots = within ?? await this.storage.getProjectHistory();
         const data = snapshots.slice(0, 100).map(s => ({
             id: s.id, 
-            label: s.label || s.eventType, 
+            label: isSensitivePath(s.filePath) ? s.eventType : (s.label || s.eventType), 
             path: s.filePath, 
             date: new Date(s.timestamp).toLocaleString() 
         }));
@@ -503,12 +591,13 @@ export class HistoryManager {
     }
 
     private async onRename(e: vscode.FileRenameEvent) {
+        if (!this.config.enabled) return;
         for (const file of e.files) {
             try {
                 if (!this.isTrackable(file.newUri)) continue;
                 const doc = await vscode.workspace.openTextDocument(file.newUri);
                 const relativePath = vscode.workspace.asRelativePath(file.newUri, false);
-                if (this.isExcluded(relativePath)) continue;
+                if (await this.skips(file.newUri, relativePath)) continue;
                 await this.storage.saveSnapshot(doc, 'rename');
             } catch (err) {
                 console.error('[HistoryManager] onRename failed:', err);
@@ -517,11 +606,12 @@ export class HistoryManager {
     }
 
     private async onDelete(e: vscode.FileDeleteEvent) {
+        if (!this.config.enabled) return;
         for (const uri of e.files) {
             try {
                 if (!this.isTrackable(uri)) continue;
                 const relativePath = vscode.workspace.asRelativePath(uri, false);
-                if (this.isExcluded(relativePath)) continue;
+                if (await this.skips(uri, relativePath)) continue;
                 const history = await this.storage.getHistoryForFile(uri);
                 if (history.length > 0) {
                     await this.storage.createLabel(`Deleted: ${relativePath}`, undefined, undefined, uri);
@@ -567,6 +657,25 @@ export class HistoryManager {
 
         await vscode.workspace.fs.writeFile(fileUri, content);
         return true;
+    }
+
+    /**
+     * Where a deleted file's relative path points: the folder whose history
+     * holds it and where it is missing, which need not be the first one.
+     */
+    public async resolveDeleted(relativePath: string): Promise<vscode.Uri | undefined> {
+        const folders = vscode.workspace.workspaceFolders || [];
+        for (const folder of folders) {
+            const history = await this.storage.getFolderHistory(folder.uri);
+            if (!history.some(s => s.filePath === relativePath && !!s.storagePath)) continue;
+            const uri = vscode.Uri.joinPath(folder.uri, relativePath);
+            try {
+                await vscode.workspace.fs.stat(uri);
+            } catch {
+                return uri;
+            }
+        }
+        return undefined;
     }
 
     public async getDeletedFiles(force: boolean = false): Promise<string[]> {

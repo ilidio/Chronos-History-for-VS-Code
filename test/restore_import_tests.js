@@ -98,7 +98,10 @@ const tick = () => new Promise(r => setTimeout(r, 5));
 /** Runs "Restore Project", picking the entry whose timestamp is `at`. */
 async function restoreTo(storage, at) {
     mockVscode.window.showQuickPick = async items => items.find(i => i.timestamp === at);
-    mockVscode.window.showWarningMessage = async () => 'Restore';
+    mockVscode.window.showWarningMessage = async message => {
+        check(!message.includes('$('), 'The confirmation shows a date, not icon markup.', message);
+        return 'Restore';
+    };
     await new ProjectRestorer(storage, undefined).restoreProjectState();
 }
 

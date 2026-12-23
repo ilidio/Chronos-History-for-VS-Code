@@ -3,6 +3,7 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
 import * as os from 'os';
+import { format } from 'date-fns';
 import { GitCommit, GitHistoryConfig, GitRangeFailure, GitRangeHistory, GitRangeTruncation } from '../types';
 import { hunkNewRange, parseHunks } from '../utils/rangeMapper';
 
@@ -28,6 +29,19 @@ export function classifyGitRangeFailure(stderr: string, fileName: string): GitRa
     }
 
     return { reason: 'unknown', message: `Git could not read the line history for ${fileName}.`, detail };
+}
+
+/** Formats a commit date as configured, keeping the time apart for sorting. */
+function readDate(raw: string, dateFormat?: string): { date: string, timestamp?: number } {
+    const timestamp = new Date(raw).getTime();
+    if (Number.isNaN(timestamp)) return { date: raw };
+    if (!dateFormat) return { date: raw, timestamp };
+    try {
+        return { date: format(timestamp, dateFormat), timestamp };
+    } catch (e) {
+        // An invalid format string in the settings.
+        return { date: raw, timestamp };
+    }
 }
 
 /**
@@ -67,7 +81,48 @@ function blockAppearsIn(diff: string): boolean {
     return added > 0;
 }
 
+const MAX_GIT_OUTPUT = 256 * 1024 * 1024;
+
 export class GitService {
+
+    /**
+     * The root of the repository a file belongs to. Paths from
+     * `getCanonicalPath` are relative to it, so commands given one must run
+     * there: the workspace folder may be a subfolder of the repository.
+     */
+    async getFileRepoRoot(filePath: string): Promise<string> {
+        const workspaceRoot = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(filePath))?.uri.fsPath;
+        let dir = path.dirname(filePath);
+        // The file's folder may be gone, but never look above the workspace for it.
+        while (!fs.existsSync(dir) && dir !== workspaceRoot && path.dirname(dir) !== dir) dir = path.dirname(dir);
+        try {
+            // Relative to `dir`, so a symlinked prefix is kept as the caller knows it.
+            const { stdout } = await this.runGit(['rev-parse', '--show-cdup'], dir);
+            return path.resolve(dir, stdout.trim() || '.');
+        } catch (e) {
+            return workspaceRoot ?? dir;
+        }
+    }
+
+    /**
+     * A file's content in a revision. Empty only when the revision does not have
+     * the file; a git failure throws, so it cannot pass for an empty file.
+     *
+     * `repoPath` is relative to the repository root.
+     */
+    async getFileAtRevision(revision: string, repoPath: string, cwd: string): Promise<string> {
+        const { stdout: listed } = await this.runGit(['ls-tree', '--full-tree', '--name-only', revision, '--', repoPath], cwd);
+        if (!listed.trim()) return '';
+        const { stdout } = await this.runGit(['show', `${revision}:${repoPath}`], cwd);
+        return stdout;
+    }
+
+    /** Like `getFileAtRevision` for the commit's first parent, if it has one. */
+    async getFileInParent(hash: string, repoPath: string, cwd: string): Promise<string> {
+        const { stdout } = await this.runGit(['rev-list', '--parents', '-n1', hash], cwd);
+        const parent = stdout.trim().split(' ')[1];
+        return parent ? this.getFileAtRevision(parent, repoPath, cwd) : '';
+    }
     
     async getWorkspaceChurn(): Promise<{added: number, deleted: number}> {
         const workspaceFolders = vscode.workspace.workspaceFolders;
@@ -102,25 +157,29 @@ export class GitService {
         });
     }
 
-    async getCommitDiff(hash1: string, hash2: string, filePath: string, startLine: number, endLine: number): Promise<string> {
+    /**
+     * The whole file's diff between two commits. A line range is deliberately not
+     * taken: `git diff` has no `-L`, and a range read from HEAD or the editor
+     * does not describe either of those versions.
+     */
+    async getCommitDiff(hash1: string, hash2: string, filePath: string): Promise<string> {
         const workspaceFolder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(filePath));
         if (!workspaceFolder) return "";
 
-        const canonicalPath = await this.getCanonicalPath(filePath);
-        const rangeArgs = (startLine === -1 && endLine === -1) ? [] : [`-L${startLine + 1},${endLine + 1}:${canonicalPath}`];
-        const args = ['-c', 'color.ui=false', 'diff', hash1, hash2, '--unified=1000', ...rangeArgs];
-        if (rangeArgs.length === 0) args.push('--', canonicalPath);
-        
-        return new Promise((resolve) => {
-            const git = cp.spawn('git', args, { cwd: workspaceFolder.uri.fsPath });
-            let stdout = '';
-            git.stdout.on('data', data => stdout += data);
-            git.on('error', err => {
-                console.warn('Git commit diff failed to start:', err);
-                resolve("");
-            });
-            git.on('close', () => resolve(stdout));
-        });
+        const paths = new Set([
+            await this.getCanonicalPath(filePath, hash1),
+            await this.getCanonicalPath(filePath, hash2)
+        ]);
+        try {
+            const { stdout } = await this.runGit(
+                ['-c', 'color.ui=false', 'diff', '-M', '--unified=1000', hash1, hash2, '--', ...paths],
+                await this.getFileRepoRoot(filePath)
+            );
+            return stdout;
+        } catch (e) {
+            console.warn('Git commit diff failed:', e);
+            return `Error calculating diff: ${e}`;
+        }
     }
 
     async getBlame(filePath: string): Promise<Map<number, number>> {
@@ -178,8 +237,9 @@ export class GitService {
 
     public async runGit(args: string[], cwd: string): Promise<{stdout: string, stderr: string}> {
         return new Promise((resolve, reject) => {
-            cp.execFile('git', args, { cwd }, (error, stdout, stderr) => {
-                if (error && error.code !== 0 && error.code !== 1) { // git diff returns 1 for differences
+            // The default buffer is 1MB, less than plenty of source files.
+            cp.execFile('git', args, { cwd, maxBuffer: MAX_GIT_OUTPUT }, (error, stdout, stderr) => {
+                if (error) {
                     reject(error);
                 } else {
                     resolve({ stdout, stderr });
@@ -202,11 +262,13 @@ export class GitService {
 
         // -L does honour -n, so the walk stops at the limit instead of producing
         // history we would only throw away while parsing.
-        const args = ['-c', 'color.ui=false', 'log', `-n${limit}`, `-L${range}:${canonicalPath}`];
+        // `-L` always follows renames; `followRenames` cannot switch that off.
+        const args = ['-c', 'color.ui=false', 'log', '--date=iso-strict', `-n${limit}`, `-L${range}:${canonicalPath}`];
         const fileName = path.basename(filePath);
+        const repoRoot = await this.getFileRepoRoot(filePath);
 
         return new Promise((resolve) => {
-            const git = cp.spawn('git', args, { cwd: workspaceFolder.uri.fsPath, env: process.env });
+            const git = cp.spawn('git', args, { cwd: repoRoot, env: process.env });
             let stdout = '';
             let stderr = '';
 
@@ -234,11 +296,11 @@ export class GitService {
                     resolve({ commits: [], failure });
                     return;
                 }
-                const commits = this.parseGitLogL(stdout, limit);
+                const commits = this.parseGitLogL(stdout, limit, config.dateFormat);
                 // Resolved after the promise settles would be too late, so the
                 // check happens here; it costs one `git log -n1` and only when
                 // the oldest commit looks like the block's beginning.
-                this.detectTruncation(commits, filePath, workspaceFolder.uri.fsPath, limit)
+                this.detectTruncation(commits, filePath, repoRoot, limit)
                     .then(truncation => resolve(truncation ? { commits, truncation } : { commits }))
                     .catch(() => resolve({ commits }));
             });
@@ -252,14 +314,16 @@ export class GitService {
         }
 
         const canonicalPath = await this.getCanonicalPath(filePath);
-        const args = ['-c', 'color.ui=false', 'log', '-p', '--follow'];
+        const args = ['-c', 'color.ui=false', 'log', '--date=iso-strict', '-p', `-n${Math.max(1, config.maxCommits)}`,
+            config.followRenames ? '--follow' : '--no-renames'];
         if (branch) {
             args.push(branch);
         }
         args.push('--', canonicalPath);
+        const repoRoot = await this.getFileRepoRoot(filePath);
         
         return new Promise((resolve) => {
-            const git = cp.spawn('git', args, { cwd: workspaceFolder.uri.fsPath, env: process.env });
+            const git = cp.spawn('git', args, { cwd: repoRoot, env: process.env });
             let stdout = '';
             let stderr = '';
 
@@ -277,7 +341,7 @@ export class GitService {
                     resolve([]); 
                     return;
                 }
-                resolve(this.parseGitLogL(stdout, config.maxCommits));
+                resolve(this.parseGitLogL(stdout, config.maxCommits, config.dateFormat));
             });
         });
     }
@@ -293,9 +357,9 @@ export class GitService {
         const canonicalPath = await this.getCanonicalPath(filePath);
         // -G looks for patches that match the regex. -p shows the patch.
         const limit = Math.max(1, config.maxCommits);
-        const args = ['-c', 'color.ui=false', 'log', '-p', `-n${limit}`, `-G${pattern}`, '--', canonicalPath];
+        const args = ['-c', 'color.ui=false', 'log', '--date=iso-strict', '-p', `-n${limit}`, `-G${pattern}`, '--', canonicalPath];
 
-        return this.runLogSearch(args, workspaceFolder.uri.fsPath, limit, '-G');
+        return this.runLogSearch(args, await this.getFileRepoRoot(filePath), limit, '-G', config.dateFormat);
     }
 
     /**
@@ -308,9 +372,9 @@ export class GitService {
 
         const canonicalPath = await this.getCanonicalPath(filePath);
         const limit = Math.max(1, config.maxCommits);
-        const args = ['-c', 'color.ui=false', 'log', '-p', `-n${limit}`, `-S${symbol}`, '--', canonicalPath];
+        const args = ['-c', 'color.ui=false', 'log', '--date=iso-strict', '-p', `-n${limit}`, `-S${symbol}`, '--', canonicalPath];
 
-        return this.runLogSearch(args, workspaceFolder.uri.fsPath, limit, '-S');
+        return this.runLogSearch(args, await this.getFileRepoRoot(filePath), limit, '-S', config.dateFormat);
     }
 
     /**
@@ -330,9 +394,9 @@ export class GitService {
         const limit = Math.max(1, config.maxCommits);
         const extension = path.extname(filePath);
         const pathspec = extension ? [`*${extension}`] : [];
-        const args = ['-c', 'color.ui=false', 'log', '-p', `-n${limit}`, `-S${symbol}`, '--', ...pathspec];
+        const args = ['-c', 'color.ui=false', 'log', '--date=iso-strict', '-p', `-n${limit}`, `-S${symbol}`, '--', ...pathspec];
 
-        return this.runLogSearch(args, workspaceFolder.uri.fsPath, limit, '-S (repository-wide)');
+        return this.runLogSearch(args, await this.getFileRepoRoot(filePath), limit, '-S (repository-wide)', config.dateFormat);
     }
 
     /**
@@ -340,7 +404,7 @@ export class GitService {
      * message of its own: these searches are fallbacks, so an empty result is
      * the right answer for the caller.
      */
-    private runLogSearch(args: string[], cwd: string, limit: number, label: string): Promise<GitCommit[]> {
+    private runLogSearch(args: string[], cwd: string, limit: number, label: string, dateFormat: string): Promise<GitCommit[]> {
         return new Promise((resolve) => {
             const git = cp.spawn('git', args, { cwd, env: process.env });
             let stdout = '';
@@ -362,7 +426,7 @@ export class GitService {
                     resolve([]);
                     return;
                 }
-                resolve(this.parseGitLogL(stdout, limit));
+                resolve(this.parseGitLogL(stdout, limit, dateFormat));
             });
         });
     }
@@ -422,11 +486,7 @@ export class GitService {
         let headContent: string;
         try {
             const canonicalPath = await this.getCanonicalPath(filePath);
-            const { stdout, stderr } = await this.runGit(['show', `HEAD:${canonicalPath}`], cwd);
-            if (!stdout && stderr) {
-                console.warn('Git show HEAD failed:', stderr);
-                return '';
-            }
+            const { stdout } = await this.runGit(['show', `HEAD:${canonicalPath}`], cwd);
             headContent = stdout;
         } catch (e) {
             // Not in HEAD at all (a new file), or not a repository.
@@ -471,9 +531,10 @@ export class GitService {
 
         const canonicalPath = await this.getCanonicalPath(filePath);
         const args = ['-c', 'color.ui=false', 'diff', '--unified=0', 'HEAD', '--', canonicalPath];
+        const repoRoot = await this.getFileRepoRoot(filePath);
 
         return new Promise((resolve) => {
-            const git = cp.spawn('git', args, { cwd: workspaceFolder.uri.fsPath, env: process.env });
+            const git = cp.spawn('git', args, { cwd: repoRoot, env: process.env });
             let stdout = '';
             let stderr = '';
 
@@ -548,6 +609,7 @@ export class GitService {
 
             if (filterFilePath) {
                 const canonicalPath = await this.getCanonicalPath(filterFilePath);
+                const repoRoot = await this.getFileRepoRoot(filterFilePath);
                 const filtered: string[] = [];
                 
                 // We check each branch if it has changes for the file compared to current HEAD
@@ -556,7 +618,7 @@ export class GitService {
                     try {
                         // git rev-list --count HEAD..branch -- file
                         // returns number of commits on 'branch' that are not in HEAD and changed 'file'
-                        const { stdout: count } = await this.runGit(['rev-list', '--count', `HEAD..${branch}`, '--', canonicalPath], cwd);
+                        const { stdout: count } = await this.runGit(['rev-list', '--count', `HEAD..${branch}`, '--', canonicalPath], repoRoot);
                         if (parseInt(count.trim()) > 0) {
                             filtered.push(branch);
                         }
@@ -615,32 +677,21 @@ export class GitService {
             }
 
             const { stdout } = await this.runGit(['ls-files', '--full-name', filePath], workspaceFolder.uri.fsPath);
-            return stdout.trim() || path.relative(workspaceFolder.uri.fsPath, filePath).replace(/\\/g, '/');
+            if (stdout.trim()) return stdout.trim();
         } catch (e) {
-            return path.relative(workspaceFolder.uri.fsPath, filePath).replace(/\\/g, '/');
+            // Fall through to the path as it stands on disk.
         }
+        return path.relative(await this.getFileRepoRoot(filePath), filePath).replace(/\\/g, '/');
     }
 
     async getRepoPath(filePath: string, hash?: string): Promise<string> {
         return this.getCanonicalPath(filePath, hash);
     }
 
+    /** `relativePath` is relative to the repository root. */
     async getFileContentFromBranch(branch: string, relativePath: string, cwd: string): Promise<string> {
         // Git expects forward slashes
-        const normalizedPath = relativePath.replace(/\\/g, '/');
-        try {
-            const repoPath = await this.getRepoPath(path.join(cwd, relativePath));
-            // First check if file exists on that branch using root-relative path
-            const { stdout: exists } = await this.runGit(['ls-tree', '-r', branch, '--name-only', repoPath], cwd);
-            if (!exists.trim()) {
-                return ''; // File doesn't exist on this branch
-            }
-            const { stdout } = await this.runGit(['show', `${branch}:${repoPath}`], cwd);
-            return stdout;
-        } catch (e) {
-            console.error(`Failed to get content from branch ${branch}:`, e);
-            return ''; 
-        }
+        return this.getFileAtRevision(branch, relativePath.replace(/\\/g, '/'), cwd);
     }
 
     /**
@@ -692,7 +743,7 @@ export class GitService {
         }
     }
 
-    private parseGitLogL(output: string, maxCommits: number): GitCommit[] {
+    private parseGitLogL(output: string, maxCommits: number, dateFormat?: string): GitCommit[] {
         const commits: GitCommit[] = [];
         const lines = output.split('\n');
         
@@ -719,14 +770,14 @@ export class GitService {
                 if (line.startsWith('Author: ')) {
                     currentCommit.author = line.substring(8).trim();
                 } else if (line.startsWith('Date: ')) {
-                    currentCommit.date = line.substring(6).trim();
+                    Object.assign(currentCommit, readDate(line.substring(6).trim(), dateFormat));
                 } else if (line.startsWith('diff --git')) {
                     captureDiff = true;
                     currentCommit.diff += line + '\n';
                 } else if (captureDiff) {
                     currentCommit.diff += line + '\n';
-                } else if (!captureDiff && line.trim().length > 0 && !line.startsWith('Author') && !line.startsWith('Date')) {
-                     // Message (indented usually)
+                } else if (line.startsWith('    ') && line.trim().length > 0) {
+                     // Only the message is indented; headers such as "Merge:" are not.
                      currentCommit.message += line.trim() + ' ';
                 }
             }

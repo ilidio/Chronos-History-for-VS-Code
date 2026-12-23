@@ -116,4 +116,32 @@ if [ $? -ne 0 ]; then
     exit 1
 fi
 
+echo "🧪 Running Capture/Storage Regression Tests..."
+node test/storage_capture_tests.js
+if [ $? -ne 0 ]; then
+    echo "❌ Capture/storage regression tests failed!"
+    exit 1
+fi
+
+echo "🧪 Running Git Repository Layout Tests (real git)..."
+node test/git_repository_layout_tests.js
+if [ $? -ne 0 ]; then
+    echo "❌ Git repository layout tests failed!"
+    exit 1
+fi
+
+echo "🧪 Running AI Safety Tests..."
+node test/ai_safety_tests.js
+if [ $? -ne 0 ]; then
+    echo "❌ AI safety tests failed!"
+    exit 1
+fi
+
+echo "🧪 Running Webview Tests..."
+node test/webview_tests.js
+if [ $? -ne 0 ]; then
+    echo "❌ Webview tests failed!"
+    exit 1
+fi
+
 echo "✅ All tests passed successfully!"

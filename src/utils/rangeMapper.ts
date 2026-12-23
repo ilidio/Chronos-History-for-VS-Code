@@ -58,6 +58,10 @@ export function parseHunks(diff: string): DiffHunk[] {
 
     let current: DiffHunk | null = null;
     let currentNew = 0;
+    // Lines the current header still announces. A changed line may itself start
+    // with "--" or "++", so only the counts tell it apart from a file header.
+    let oldLeft = 0;
+    let newLeft = 0;
 
     for (const line of diff.split(/\r?\n/)) {
         const match = line.match(HUNK_HEADER);
@@ -71,20 +75,26 @@ export function parseHunks(diff: string): DiffHunk[] {
                 touchedLines: new Set<number>()
             };
             currentNew = newSideStart(current);
+            oldLeft = current.oldLines;
+            newLeft = current.newLines;
             continue;
         }
 
-        if (!current) continue;
+        if (!current || (oldLeft <= 0 && newLeft <= 0)) continue;
 
         if (line.startsWith(' ')) {
             currentNew++;
-        } else if (line.startsWith('-') && !line.startsWith('---')) {
+            oldLeft--;
+            newLeft--;
+        } else if (line.startsWith('-')) {
             // A deletion leaves a seam at the current new-side position and does
             // not advance it.
             current.touchedLines.add(currentNew);
-        } else if (line.startsWith('+') && !line.startsWith('+++')) {
+            oldLeft--;
+        } else if (line.startsWith('+')) {
             current.touchedLines.add(currentNew);
             currentNew++;
+            newLeft--;
         }
     }
 
@@ -142,4 +152,13 @@ export function clampRange(range: LineRange, lineCount: number): LineRange {
     const startLine = Math.max(0, Math.min(range.startLine, lastLine));
     const endLine = Math.max(startLine, Math.min(range.endLine, lastLine));
     return { startLine, endLine };
+}
+
+/**
+ * The value when it is a range, otherwise undefined. A command run from the
+ * explorer menu receives the selected URIs where the editor passes a range.
+ */
+export function asRange<T>(value: T): T | undefined {
+    const candidate = value as { start?: { line?: unknown }, end?: { line?: unknown } } | undefined;
+    return typeof candidate?.start?.line === 'number' && typeof candidate?.end?.line === 'number' ? value : undefined;
 }
