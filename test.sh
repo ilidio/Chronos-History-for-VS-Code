@@ -137,4 +137,11 @@ if [ $? -ne 0 ]; then
     exit 1
 fi
 
+echo "🧪 Running Webview Tests..."
+node test/webview_tests.js
+if [ $? -ne 0 ]; then
+    echo "❌ Webview tests failed!"
+    exit 1
+fi
+
 echo "✅ All tests passed successfully!"

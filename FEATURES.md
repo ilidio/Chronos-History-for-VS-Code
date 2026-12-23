@@ -39,12 +39,12 @@ A local + Git history tracking system that auto-captures snapshots of file chang
 ## Restore / time travel
 
 - **Restore Snapshot** — restore a single file version.
-- **Restore Project to...** — global "soft undo" reverting the entire workspace to a point in time.
+- **Restore Project to...** — global "soft undo" reverting files with history to a point in time; it never deletes, and saves what it overwrites.
 - **Deleted Files view** — preview and one-click restore of recently deleted files.
 
 ## Local Experiments (safe mode)
 
-- **Start / Manage Experiment** — temporary checkpoint session; **Keep** or **Discard** all changes without Git branches.
+- **Start / Manage Experiment** — temporary checkpoint session; **Keep** or **Discard** the changes made in VS Code without Git branches.
 - Optional AI post-mortem on stop.
 
 ## AI features (Google Gemini)

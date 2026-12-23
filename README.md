@@ -86,7 +86,8 @@ Chronos adds a dedicated icon to your Activity Bar (the "Black Hole" icon) with 
 #### 1. Show History (with Session Replay)
 **The File-specific "Time Machine".**
 This opens a timeline of every automatic snapshot taken for the **currently active file**. Use this when you want to see how a specific file has evolved over the last few hours or days, compare versions side-by-side, or restore the file to a previous state.
-*   **🎬 Session Replay ("Code Cinema"):** Use the built-in player controls (`◀`, `▶`, `⏸`) to watch your code evolve over time.
+*   **🎬 Session Replay ("Code Cinema"):** Use the player controls (`◀` back, `▶`/`⏸` play and pause, `⏭` forward) to watch your code evolve from the oldest version to the newest. Each step is shown in the inline preview, so the controls appear when `chronos.diff.enableHtmlPreview` is on.
+*   **🔎 Search:** The search box filters the list; tick **Deep** to search inside the stored content.
 
 #### 2. Show History for Selection (Chronos History)
 **A local "Time Machine" for your uncommitted work.**
@@ -110,7 +111,7 @@ This feature integrates deeply with Git to track the evolution of specific lines
 #### 4. Show Project History (with Deep Search)
 **The Global Activity Feed.**
 This provides a bird's-eye view of changes across your **entire workspace**. It lists snapshots from all files, sorted chronologically.
-*   **🔍 Deep Content Search:** Search through the **actual content** of historical snapshots. Toggle "Deep Search" to find functions or code blocks you deleted days ago, even if you don't remember the filename.
+*   **🔍 Deep Content Search:** Search through the **actual content** of historical snapshots. Tick **Deep** next to the search box to find functions or code blocks you deleted days ago, even if you don't remember the filename.
 
 #### 5. Show History Graph
 **Interactive Visualization.**
@@ -142,7 +143,7 @@ Chronos takes snapshots automatically, but sometimes you want to mark a specific
 #### 9. Restore Project to...
 **Global Time Travel.**
 Restore your entire workspace to a specific point in time. This acts as a "Soft Undo" for the whole project.
-*   **How to Use:** Run "Chronos: Restore Project to..." from the Command Palette, and select a timestamp from the list. All files will be reverted to their state at that moment.
+*   **How to Use:** Run "Chronos: Restore Project to..." from the Command Palette, and select a timestamp from the list. Files with history from that moment are reverted to it, and their current content is saved to history first. Files with no history from then, and files with unsaved changes, are left as they are.
 
 #### 10. Generate Commit Message
 **AI-Powered Drafts.**
@@ -171,15 +172,15 @@ Share specific moments of your work with teammates.
 ### ✨ AI-Powered Insights (Gemini)
 Chronos now integrates with Google Gemini to provide intelligent analysis of your code history.
 *   **🌅 Daily Progress Briefing:** Wake up to a summary of your work. When you start VS Code, Chronos analyzes your last session and provides a concise briefing of your achievements—perfect for stand-ups!
-*   **🧠 Semantic Search:** Don't just search for text—search for *intent*. "Show me where I fixed the auth bug" will find relevant snapshots even if the word "auth" isn't in the message.
-*   **✨ Explain Changes:** A dedicated button in any history view that provides an AI explanation of the *intent* and *logic* behind any snapshot.
+*   **🧠 Semantic Search:** Don't just search for text—search for *intent*. "Show me where I fixed the auth bug" will find relevant snapshots even if the word "auth" isn't in the message. Type what you are looking for and click **Semantic** (needs an API key).
+*   **✨ Explain Changes:** A button in the history views that gives an AI explanation of the *intent* and *logic* behind a snapshot or commit. Turn it on with `chronos.ai.explainChanges`; it needs an API key.
 *   **📈 Smart Summaries:** Automatically generates concise labels for your snapshots as you work.
 
 ### 🧪 Local Experiments (Safe Mode)
 Safely try out risky refactors without Git branches.
 *   **Start:** Use the Command Palette (`Cmd+Shift+P`) -> `Chronos: Start Experiment`.
 *   **Manage:** Use the Status Bar item or Command Palette to "Keep" or "Discard" the experiment.
-*   **Discard:** Instantly reverts all files to the state before the experiment started.
+*   **Discard:** Reverts the files changed in VS Code during the experiment. Changes made outside VS Code are not reverted.
 
 ---
 
@@ -233,7 +234,7 @@ a failed migration costs nothing; removing the old folder is left to you.
 | `chronos.viewMode` | `panel` | Display history in a main `editor` tab or a bottom `panel`. |
 | `chronos.ai.apiKey` | `""` | Your Google Gemini API Key. |
 | `chronos.ai.language` | `English` | Language for AI summaries and briefings. |
-| `chronos.showDiffSideBySide` | `true` | Use native side-by-side diff editor. |
+| `chronos.showDiffSideBySide` | `true` | Open comparisons in the native side-by-side diff editor. When off, diffs are shown inside the history view. |
 | `chronos.maxDays` | `30` | Days to keep history before pruning (skips pinned snapshots). |
 | `chronos.saveInProjectFolder` | `false` | Save history in `.history/` inside your project. |
 | `chronos.customStoragePath` | `""` | Global folder for all history (e.g. `~/.chronos-history`). Changing it offers to copy existing history across; nothing is moved or deleted without asking. |
