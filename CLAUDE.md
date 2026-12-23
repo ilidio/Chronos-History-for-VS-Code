@@ -69,8 +69,14 @@ src/
   historyFilter.ts      Snapshot filtering for a line range (content-anchored)
   utils/rangeMapper.ts  Pure diff/line-range maths shared by the above
   utils/contextResolver.ts  Resolves the enclosing function/class around the cursor
-  views/                Webview + tree-data providers (history panel, graph,
-                        heatmap, activity, divergence, deleted files)
+  utils/fileSafety.ts   Path and file-write guards shared by storage and restore
+  ai/promptSafety.ts    Diff compaction and secret withholding before any prompt
+  experiment.ts         Experiment sessions (start, keep, discard all changes)
+  historyActions.ts     What the history views' buttons do, without any view code
+  views/                Webview + tree-data providers (graph, heatmap, activity,
+                        divergence, deleted files). The history panel and the
+                        editor tab share historyHost.ts and one page
+resources/webview/      The page scripts and styles the webviews load under CSP
 ```
 
 Keep separation of concerns: webview/view logic stays decoupled from core extension logic. Snapshot writes in `storage.ts` must be atomic and degrade gracefully on disk errors.
