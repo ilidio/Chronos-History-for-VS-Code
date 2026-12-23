@@ -542,24 +542,32 @@ async function openDiffGitCurrent(commit: GitCommit, filePath: string, selection
 }
 
 async function restoreDeletedFile(item: DeletedFileItem) {
-    if (!vscode.workspace.workspaceFolders) return;
-    const fileUri = resolveSnapshotUri(item.filePath);
-    const history = await storage.getHistoryForFile(fileUri);
-    if (history.length === 0) return;
-    const snapshotUri = await storage.getSnapshotUri(history[0], fileUri);
-    const content = await vscode.workspace.fs.readFile(snapshotUri);
-    await vscode.workspace.fs.writeFile(fileUri, content);
-    deletedFilesProvider.refresh();
+    if (!vscode.workspace.workspaceFolders || !item?.filePath) return;
+    try {
+        const restored = await manager.restoreDeletedFile(resolveSnapshotUri(item.filePath));
+        if (!restored) {
+            vscode.window.showWarningMessage(`Chronos: no stored content for ${item.filePath}.`);
+            return;
+        }
+        deletedFilesProvider.refresh();
+    } catch (e) {
+        vscode.window.showErrorMessage('Failed to restore file: ' + e);
+    }
 }
 
 async function previewDeletedFile(item: DeletedFileItem) {
-    if (!vscode.workspace.workspaceFolders) return;
-    const fileUri = resolveSnapshotUri(item.filePath);
-    const history = await storage.getHistoryForFile(fileUri);
-    if (history.length === 0) return;
-    const snapshotUri = await storage.getSnapshotUri(history[0], fileUri);
-    const doc = await vscode.workspace.openTextDocument(snapshotUri);
-    await vscode.window.showTextDocument(doc, { preview: true });
+    if (!vscode.workspace.workspaceFolders || !item?.filePath) return;
+    try {
+        const latest = await manager.getLatestContent(resolveSnapshotUri(item.filePath));
+        if (!latest) {
+            vscode.window.showWarningMessage(`Chronos: no stored content for ${item.filePath}.`);
+            return;
+        }
+        const doc = await vscode.workspace.openTextDocument(latest.uri);
+        await vscode.window.showTextDocument(doc, { preview: true });
+    } catch (e) {
+        vscode.window.showErrorMessage('Failed to preview file: ' + e);
+    }
 }
 
 async function ensureStorage() { await storage.init(); }

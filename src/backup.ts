@@ -1,9 +1,8 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
-import * as os from 'os';
 import AdmZip from 'adm-zip';
-import { HistoryStorage } from './storage';
+import { HistoryStorage, isSafeBlobName } from './storage';
 import { HistoryIndex, Snapshot } from './types';
 
 export class BackupService {
@@ -61,63 +60,56 @@ export class BackupService {
             fs.mkdirSync(rootPath, { recursive: true });
         }
 
-        const zip = new AdmZip(sourcePath);
-        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chronos-import-'));
-
         try {
-            zip.extractAllTo(tempDir, true);
+            // The archive is someone else's input. Nothing is extracted: only the
+            // index and the blobs it names are read, each under a checked name.
+            const zip = new AdmZip(sourcePath);
+            const indexEntry = zip.getEntry('index.json');
+            if (!indexEntry) throw new Error('the file has no index.json');
+            const imported = JSON.parse(indexEntry.getData().toString('utf8')) as HistoryIndex;
+            if (!imported || !Array.isArray(imported.snapshots)) throw new Error('index.json is not a history index');
 
-            const importIndexUri = vscode.Uri.file(path.join(tempDir, 'index.json'));
-            const localIndexUri = vscode.Uri.file(path.join(rootPath, 'index.json'));
+            const usable = imported.snapshots.filter(isImportable);
+            let unusable = imported.snapshots.length - usable.length;
 
-            let importedIndex: HistoryIndex = { snapshots: [] };
-            let localIndex: HistoryIndex = { snapshots: [] };
-
-            // Read Imported Index
-            if (fs.existsSync(importIndexUri.fsPath)) {
-                const data = fs.readFileSync(importIndexUri.fsPath, 'utf8');
-                importedIndex = JSON.parse(data);
-            }
-
-            // Read Local Index
-            if (fs.existsSync(localIndexUri.fsPath)) {
-                const data = fs.readFileSync(localIndexUri.fsPath, 'utf8');
-                localIndex = JSON.parse(data);
-            }
-
-            const existingIds = new Set(localIndex.snapshots.map(s => s.id));
-            let addedCount = 0;
-
-            for (const snapshot of importedIndex.snapshots) {
-                if (!existingIds.has(snapshot.id)) {
-                    // Add to index
-                    localIndex.snapshots.push(snapshot);
-                    existingIds.add(snapshot.id);
-                    addedCount++;
-
-                    // Copy snapshot content file
-                    if (snapshot.storagePath) {
-                        const srcBlob = path.join(tempDir, snapshot.storagePath);
-                        const destBlob = path.join(rootPath, snapshot.storagePath);
-                        if (fs.existsSync(srcBlob)) {
-                            fs.copyFileSync(srcBlob, destBlob);
-                        }
+            const added = await this.storage.mergeSnapshots(rootUri, usable, async snapshot => {
+                if (!snapshot.storagePath) return true;
+                const blob = zip.getEntry(snapshot.storagePath);
+                if (!blob) {
+                    unusable++;
+                    return false;
+                }
+                const data = blob.getData();
+                const destination = path.join(rootPath, snapshot.storagePath);
+                try {
+                    // 'wx': never overwrite content that is already history.
+                    fs.writeFileSync(destination, data, { flag: 'wx' });
+                } catch (e) {
+                    if ((e as NodeJS.ErrnoException).code !== 'EEXIST' || !fs.readFileSync(destination).equals(data)) {
+                        unusable++;
+                        return false;
                     }
                 }
-            }
+                return true;
+            });
 
-            // Save merged index
-            if (addedCount > 0) {
-                fs.writeFileSync(localIndexUri.fsPath, JSON.stringify(localIndex, null, 2));
-            }
-
-            vscode.window.showInformationMessage(`Import complete. Added ${addedCount} snapshots.`);
-
+            const skipped = unusable > 0 ? ` ${unusable} unusable or unsafe entries were skipped.` : '';
+            vscode.window.showInformationMessage(`Import complete. Added ${added} snapshots.${skipped}`);
         } catch (e) {
             throw new Error(`Import failed: ${e}`);
-        } finally {
-            // Cleanup temp
-            fs.rmSync(tempDir, { recursive: true, force: true });
         }
     }
+}
+
+/**
+ * Whether an imported entry is safe to keep: its content name stays inside the
+ * storage root and its file path inside the workspace, since a restore writes
+ * to it.
+ */
+function isImportable(s: Snapshot): boolean {
+    if (!s || typeof s.id !== 'string' || !Number.isFinite(s.timestamp) || typeof s.filePath !== 'string') return false;
+    if (s.storagePath !== undefined && !isSafeBlobName(s.storagePath)) return false;
+    return !path.isAbsolute(s.filePath)
+        && !path.win32.isAbsolute(s.filePath)
+        && !s.filePath.split(/[\\/]/).includes('..');
 }

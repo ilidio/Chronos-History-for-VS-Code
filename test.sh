@@ -109,4 +109,11 @@ if [ $? -ne 0 ]; then
     exit 1
 fi
 
+echo "🧪 Running Restore/Import Regression Tests..."
+node test/restore_import_tests.js
+if [ $? -ne 0 ]; then
+    echo "❌ Restore/import regression tests failed!"
+    exit 1
+fi
+
 echo "✅ All tests passed successfully!"

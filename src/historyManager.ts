@@ -67,13 +67,14 @@ export class HistoryManager {
             vscode.window.onDidChangeTextEditorSelection(this.onSelectionChange, this)
         );
 
-        setTimeout(() => {
+        setTimeout(async () => {
             if (this.config.respectGitIgnore) {
                 this.gitIgnoreService.refreshGitIgnorePatterns(true); // Initial load if enabled
             }
+            // Maintenance first: a baseline taken for an open file must be judged
+            // against the history that survives it, not the one about to expire.
+            await this.storage.prune(this.config.maxDays, this.config.maxSizeMB).catch(err => console.error('Pruning failed:', err));
             vscode.workspace.textDocuments.forEach(doc => this.onOpen(doc));
-            // Maintenance
-            this.storage.prune(this.config.maxDays, this.config.maxSizeMB).catch(err => console.error('Pruning failed:', err));
         }, 1000);
     }
 
@@ -367,37 +368,40 @@ export class HistoryManager {
             let magnitude = { added: 0, deleted: 0 };
             
             const history = await this.storage.getHistoryForFile(doc.uri);
-            let diff = '';
             // Labels store no content, so they cannot be diffed against. The newest
             // entry is often a label (they are matched for every file), and asking
             // for its content threw, which silently aborted every save.
-            const prev = history.find(s => !!s.storagePath);
+            const prev = history.find(s => !!s.storagePath && !s.contentMissing);
             if (prev) {
-                const prevPath = (await this.storage.getSnapshotUri(prev, doc.uri)).fsPath;
-                diff = await this.gitService.getDiff(prevPath, doc.fileName);
-                
-                if (diff && diff.trim().length > 0) {
-                    magnitude = this.parseMagnitude(diff);
-                    if (this.aiService.isEnabled('smartSummaries')) {
-                        label = await this.aiService.summarizeDiff(diff);
+                // The diff only describes the change. Whether there is one is for
+                // saveSnapshot to say: with nothing to compare against, or a
+                // failed diff, an empty result used to drop the save.
+                try {
+                    const prevPath = (await this.storage.getSnapshotUri(prev, doc.uri)).fsPath;
+                    const diff = await this.gitService.getDiff(prevPath, doc.fileName);
+                    if (diff && diff.trim().length > 0) {
+                        magnitude = this.parseMagnitude(diff);
+                        if (this.aiService.isEnabled('smartSummaries')) {
+                            label = await this.aiService.summarizeDiff(diff);
+                        }
                     }
+                } catch (e) {
+                    console.error('[HistoryManager] Could not diff against the previous snapshot:', e);
                 }
             }
 
-            if (diff && diff.trim().length > 0) {
-                const result = await this.storage.saveSnapshot(
-                    doc, 
-                    'save', 
-                    label, 
-                    undefined, 
-                    magnitude.added, 
-                    magnitude.deleted
-                );
-                
-                if (result) {
-                    const msg = label ? `Snapshot: ${label}` : `Snapshot: ${relativePath}`;
-                    vscode.window.setStatusBarMessage(msg, 3000);
-                }
+            const result = await this.storage.saveSnapshot(
+                doc,
+                'save',
+                label,
+                undefined,
+                magnitude.added,
+                magnitude.deleted
+            );
+
+            if (result) {
+                const msg = label ? `Snapshot: ${label}` : `Snapshot: ${relativePath}`;
+                vscode.window.setStatusBarMessage(msg, 3000);
             }
         } catch (e) {
             console.error('[HistoryManager] Save failed:', e);
@@ -535,6 +539,34 @@ export class HistoryManager {
         } else {
             await this.storage.createLabel(name, description, document);
         }
+    }
+
+    /** The newest entry of a file whose content can actually be opened. */
+    public async getLatestContent(fileUri: vscode.Uri): Promise<{ snapshot: Snapshot, uri: vscode.Uri } | undefined> {
+        const history = await this.storage.getHistoryForFile(fileUri);
+        // Not simply the newest entry: deleting a file records a label on top.
+        const snapshot = history.find(s => !!s.storagePath && !s.contentMissing);
+        if (!snapshot) return undefined;
+        return { snapshot, uri: await this.storage.getSnapshotUri(snapshot, fileUri) };
+    }
+
+    /** Writes a deleted file back. False when no content was ever kept for it. */
+    public async restoreDeletedFile(fileUri: vscode.Uri): Promise<boolean> {
+        const latest = await this.getLatestContent(fileUri);
+        if (!latest) return false;
+        const content = await vscode.workspace.fs.readFile(latest.uri);
+
+        // The list may be stale and the file back already; keep what it holds.
+        let current: Uint8Array | undefined;
+        try {
+            current = await vscode.workspace.fs.readFile(fileUri);
+        } catch {
+            current = undefined;
+        }
+        if (current) await this.storage.preserveContent(fileUri, current, 'Before restore');
+
+        await vscode.workspace.fs.writeFile(fileUri, content);
+        return true;
     }
 
     public async getDeletedFiles(force: boolean = false): Promise<string[]> {

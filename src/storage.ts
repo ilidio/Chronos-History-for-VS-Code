@@ -33,11 +33,25 @@ export interface MigrationResult {
     failed: { path: string; reason: string }[];
 }
 
+/**
+ * True when a `storagePath` can only name a blob inside its storage root.
+ *
+ * The value comes from `index.json`, which an import can fill with anything, and
+ * it is used to read and to delete: `../` would reach any file on disk.
+ */
+export function isSafeBlobName(name: unknown): name is string {
+    return typeof name === 'string'
+        && /^[A-Za-z0-9._-]+$/.test(name)
+        && name !== '.' && name !== '..'
+        && !name.startsWith('index.')
+        && name !== 'workspaces.json';
+}
+
 export class HistoryStorage {
     private globalStorageRoot: vscode.Uri;
     private indices: Map<string, { index: HistoryIndex, root: vscode.Uri }> = new Map();
     private initialized = false;
-    private saveQueue: Promise<void> = Promise.resolve();
+    private queue: Promise<unknown> = Promise.resolve();
 
     constructor(private context: vscode.ExtensionContext, private outputChannel?: vscode.OutputChannel) {
         this.globalStorageRoot = this.resolveGlobalStorageRoot();
@@ -293,10 +307,44 @@ export class HistoryStorage {
         }
     }
 
+    /**
+     * Runs `task` once every earlier one has finished.
+     *
+     * Everything that reads an index and writes it back goes through here, as
+     * does every reload of the cache: two saves interleaving across their awaits
+     * each worked on their own copy, and the last write dropped the other's
+     * entry. Not re-entrant: a task must not call `exclusive` again.
+     */
+    private exclusive<T>(task: () => Promise<T>): Promise<T> {
+        const result = this.queue.then(task);
+        // The queue only orders work; a failure is the caller's to handle and
+        // must not poison every later task.
+        this.queue = result.catch(() => {});
+        return result;
+    }
+
+    /** The newest entry of a file that holds content; labels hold none. */
+    private lastContentSnapshot(index: HistoryIndex, normalizedRelPath: string): Snapshot | undefined {
+        return index.snapshots
+            .filter(s => !!s.storagePath && this.normalizePath(s.filePath) === normalizedRelPath)
+            .sort((a, b) => b.timestamp - a.timestamp)[0];
+    }
+
     async saveSnapshot(
         document: vscode.TextDocument, 
         eventType: Snapshot['eventType'], 
         label?: string, 
+        description?: string,
+        linesAdded?: number,
+        linesDeleted?: number
+    ): Promise<Snapshot | null> {
+        return this.exclusive(() => this.writeSnapshot(document, eventType, label, description, linesAdded, linesDeleted));
+    }
+
+    private async writeSnapshot(
+        document: vscode.TextDocument,
+        eventType: Snapshot['eventType'],
+        label?: string,
         description?: string,
         linesAdded?: number,
         linesDeleted?: number
@@ -321,11 +369,9 @@ export class HistoryStorage {
 
         const currentContent = document.getText();
 
-        const lastSnapshot = [...index.snapshots]
-            .filter(s => this.normalizePath(s.filePath) === normalizedRelPath)
-            .sort((a, b) => b.timestamp - a.timestamp)[0];
+        const lastSnapshot = this.lastContentSnapshot(index, normalizedRelPath);
 
-        if (eventType !== 'label' && lastSnapshot && lastSnapshot.storagePath) {
+        if (eventType !== 'label' && lastSnapshot && isSafeBlobName(lastSnapshot.storagePath)) {
             try {
                 const lastUri = vscode.Uri.joinPath(root, lastSnapshot.storagePath);
                 const lastData = await vscode.workspace.fs.readFile(lastUri);
@@ -369,9 +415,80 @@ export class HistoryStorage {
         return snapshot;
     }
 
+    /**
+     * Records `content` as the state of a file that is about to be overwritten.
+     *
+     * Unlike `saveSnapshot` it takes the bytes on disk, and it throws when they
+     * could not be kept: the caller must then leave the file alone.
+     */
+    async preserveContent(fileUri: vscode.Uri, content: Uint8Array, label: string): Promise<void> {
+        return this.exclusive(async () => {
+            await this.init();
+            const { root, indexUri } = await this.getStorageForFile(fileUri);
+            const index = await this.loadIndex(indexUri);
+            const relativePath = vscode.workspace.asRelativePath(fileUri, false);
+
+            const last = this.lastContentSnapshot(index, this.normalizePath(relativePath));
+            if (last && isSafeBlobName(last.storagePath)) {
+                try {
+                    const stored = await vscode.workspace.fs.readFile(vscode.Uri.joinPath(root, last.storagePath));
+                    if (Buffer.from(stored).equals(Buffer.from(content))) return;
+                } catch (e) {
+                    // Missing content preserves nothing; write it again.
+                }
+            }
+
+            const id = uuidv4();
+            await vscode.workspace.fs.createDirectory(root);
+            await vscode.workspace.fs.writeFile(vscode.Uri.joinPath(root, id), content);
+            index.snapshots.push({ id, timestamp: Date.now(), filePath: relativePath, eventType: 'manual', storagePath: id, label });
+            await this.saveIndex(index, indexUri);
+        });
+    }
+
+    /**
+     * Adds entries from another index to the one under `root`, through the same
+     * cache and queue as every save, so a later save cannot overwrite them.
+     * `writeContent` runs only for entries that are new here.
+     */
+    async mergeSnapshots(
+        root: vscode.Uri,
+        snapshots: Snapshot[],
+        writeContent: (snapshot: Snapshot) => Promise<boolean>
+    ): Promise<number> {
+        return this.exclusive(async () => {
+            await this.init();
+            const indexUri = vscode.Uri.joinPath(root, 'index.json');
+            const index = await this.loadIndex(indexUri, true);
+            const existing = new Set(index.snapshots.map(s => s.id));
+            let added = 0;
+            for (const snapshot of snapshots) {
+                if (existing.has(snapshot.id) || !(await writeContent(snapshot))) continue;
+                index.snapshots.push(snapshot);
+                existing.add(snapshot.id);
+                added++;
+            }
+            if (added > 0) await this.saveIndex(index, indexUri);
+            return added;
+        });
+    }
+
+    /** One workspace folder's history, newest first. */
+    async getFolderHistory(folderUri: vscode.Uri): Promise<Snapshot[]> {
+        await this.init();
+        const loaded = await this.refreshIndices();
+        const { indexUri } = await this.getStorageForFile(folderUri);
+        const own = loaded.find(([key]) => key === indexUri.toString());
+        return own ? [...own[1].index.snapshots].sort((a, b) => b.timestamp - a.timestamp) : [];
+    }
+
     async getHistoryForFile(fileUri: vscode.Uri, force: boolean = false): Promise<Snapshot[]> {
         await this.init();
-        await this.refreshIndices(force); // Optionally force reload to see changes from other instances
+        const loaded = await this.refreshIndices(force); // Optionally force reload to see changes from other instances
+        // The shared store also holds other projects, whose README.md is not
+        // this one.
+        const { indexUri } = await this.getStorageForFile(fileUri);
+        const visible = new Set([indexUri.toString(), this.rootIndexKey()]);
         
         const rawRelPath = vscode.workspace.asRelativePath(fileUri, false);
         const normalizedRelPath = this.normalizePath(rawRelPath);
@@ -380,7 +497,8 @@ export class HistoryStorage {
         let results: Snapshot[] = [];
         const rootById = new Map<string, vscode.Uri>();
 
-        for (const [key, { index, root }] of this.indices.entries()) {
+        for (const [key, { index, root }] of loaded) {
+            if (!visible.has(key)) continue;
             const matches = index.snapshots.filter(s => {
                 const sPath = this.normalizePath(s.filePath);
                 const match = sPath === normalizedRelPath || 
@@ -422,7 +540,19 @@ export class HistoryStorage {
         return annotated;
     }
 
-    private async refreshIndices(force: boolean = false): Promise<void> {
+    /**
+     * Brings the cache up to date and returns what it then holds. Readers
+     * iterate the returned list: a forced reload queued behind them empties the
+     * cache.
+     */
+    private refreshIndices(force: boolean = false): Promise<[string, { index: HistoryIndex, root: vscode.Uri }][]> {
+        return this.exclusive(async () => {
+            await this.reloadIndices(force);
+            return [...this.indices];
+        });
+    }
+
+    private async reloadIndices(force: boolean): Promise<void> {
         if (force) {
             this.indices.clear();
         }
@@ -550,6 +680,10 @@ export class HistoryStorage {
      * their report is passed in explicitly.
      */
     public async removeOrphanedEntries(reports: OrphanReport[]): Promise<{ removed: number; keptWithContent: number }> {
+        return this.exclusive(() => this.dropOrphanedEntries(reports));
+    }
+
+    private async dropOrphanedEntries(reports: OrphanReport[]): Promise<{ removed: number; keptWithContent: number }> {
         await this.init();
         let removed = 0;
         let keptWithContent = 0;
@@ -575,7 +709,7 @@ export class HistoryStorage {
                     // Re-checked here from the path, not taken from the report:
                     // nothing but Chronos's own files is dropped this way.
                     removed++;
-                    if (s.storagePath) blobsToDelete.push(vscode.Uri.joinPath(root, s.storagePath));
+                    if (isSafeBlobName(s.storagePath)) blobsToDelete.push(vscode.Uri.joinPath(root, s.storagePath));
                 } else if (await this.isContentMissing(root, s)) {
                     removed++;
                 } else {
@@ -758,13 +892,28 @@ export class HistoryStorage {
         return out;
     }
 
+    /**
+     * The index directly under the storage root. It belongs to no project (files
+     * outside any workspace, and older history), so every project may read it.
+     */
+    private rootIndexKey(): string {
+        return vscode.Uri.joinPath(this.globalStorageRoot, 'index.json').toString();
+    }
+
+    /** Indices whose history this window may show: its own and the unowned one. */
+    private async getVisibleIndexKeys(): Promise<Set<string>> {
+        return (await this.getOwnIndexKeys()).add(this.rootIndexKey());
+    }
+
+    /** History of the project(s) open here, never of others in a shared store. */
     async getProjectHistory(force: boolean = false): Promise<Snapshot[]> {
         await this.init();
-        await this.refreshIndices(force);
+        const loaded = await this.refreshIndices(force);
+        const visible = await this.getVisibleIndexKeys();
         
         let all: Snapshot[] = [];
-        for (const { index } of this.indices.values()) {
-            all = all.concat(index.snapshots);
+        for (const [key, { index }] of loaded) {
+            if (visible.has(key)) all = all.concat(index.snapshots);
         }
         return all.sort((a, b) => b.timestamp - a.timestamp);
     }
@@ -775,6 +924,9 @@ export class HistoryStorage {
 
         if (!snapshot.storagePath) {
             throw new Error(`Snapshot ${snapshot.id} has no storagePath`);
+        }
+        if (!isSafeBlobName(snapshot.storagePath)) {
+            throw new Error(`Snapshot ${snapshot.id} points outside the history storage`);
         }
 
         for (const { index, root } of this.indices.values()) {
@@ -788,7 +940,7 @@ export class HistoryStorage {
     }
 
     /**
-     * Writes an index, serialized against the other index writes.
+     * Writes an index. Callers run inside `exclusive`.
      *
      * A failed write used to be logged and swallowed, which is how an index can
      * end up describing history that is no longer there: `prune()` deleted the
@@ -797,15 +949,6 @@ export class HistoryStorage {
      * so callers that are about to delete content can stop.
      */
     private async saveIndex(index: HistoryIndex, indexUri: vscode.Uri): Promise<void> {
-        const task = this.saveQueue.then(() => this.writeIndex(index, indexUri));
-        // The queue exists only to serialize writes. It must not be left in a
-        // rejected state, or every later save would fail on an error that has
-        // already been reported and handled.
-        this.saveQueue = task.catch(() => {});
-        return task;
-    }
-
-    private async writeIndex(index: HistoryIndex, indexUri: vscode.Uri): Promise<void> {
         try {
             // Update activity timestamp before saving
             if (index.workspace) {
@@ -835,8 +978,12 @@ export class HistoryStorage {
     }
 
     async createLabel(name: string, description?: string, document?: vscode.TextDocument, fileUri?: vscode.Uri) {
+        return this.exclusive(() => this.writeLabel(name, description, document, fileUri));
+    }
+
+    private async writeLabel(name: string, description?: string, document?: vscode.TextDocument, fileUri?: vscode.Uri) {
         if (document) {
-            await this.saveSnapshot(document, 'label', name, description);
+            await this.writeSnapshot(document, 'label', name, description);
             return;
         }
 
@@ -864,8 +1011,12 @@ export class HistoryStorage {
     }
 
     async togglePin(snapshotId: string): Promise<boolean> {
+        return this.exclusive(() => this.flipPin(snapshotId));
+    }
+
+    private async flipPin(snapshotId: string): Promise<boolean> {
         await this.init();
-        await this.refreshIndices();
+        await this.reloadIndices(false);
 
         for (const [key, { index }] of this.indices) {
             const snapshot = index.snapshots.find(s => s.id === snapshotId);
@@ -881,10 +1032,15 @@ export class HistoryStorage {
 
     async prune(maxDays: number, maxSizeMB: number = 500): Promise<void> {
         if (maxDays <= 0 && maxSizeMB <= 0) return;
-        await this.init();
-        await this.refreshIndices(true);
+        return this.exclusive(() => this.applyRetention(maxDays, maxSizeMB));
+    }
 
-        const cutoff = Date.now() - (maxDays * 24 * 60 * 60 * 1000);
+    private async applyRetention(maxDays: number, maxSizeMB: number): Promise<void> {
+        await this.init();
+        await this.reloadIndices(true);
+
+        // Zero or less switches the age limit off; it does not expire everything.
+        const cutoff = maxDays > 0 ? Date.now() - (maxDays * 24 * 60 * 60 * 1000) : -Infinity;
         const maxSizeBytes = maxSizeMB * 1024 * 1024;
         const ownKeys = await this.getOwnIndexKeys();
 
@@ -975,7 +1131,7 @@ export class HistoryStorage {
                 }
 
                 for (const s of toDelete) {
-                    if (s.storagePath) {
+                    if (isSafeBlobName(s.storagePath)) {
                         try {
                             const blobUri = vscode.Uri.joinPath(root, s.storagePath);
                             await vscode.workspace.fs.delete(blobUri, { recursive: false, useTrash: false });
@@ -1007,13 +1163,15 @@ export class HistoryStorage {
 
     async search(query: string, searchContent: boolean = false): Promise<Snapshot[]> {
         await this.init();
-        await this.refreshIndices();
+        const loaded = await this.refreshIndices();
+        const visible = await this.getVisibleIndexKeys();
         
         const results: Snapshot[] = [];
         const limit = 50;
         const lowerQuery = query.toLowerCase();
         
-        for (const { index, root } of this.indices.values()) {
+        for (const [key, { index, root }] of loaded) {
+            if (!visible.has(key)) continue;
             if (results.length >= limit) break;
             
             for (const snapshot of index.snapshots) {
@@ -1025,7 +1183,7 @@ export class HistoryStorage {
                 else if (snapshot.filePath.toLowerCase().includes(lowerQuery)) match = true;
                 else if (snapshot.eventType.toLowerCase().includes(lowerQuery)) match = true;
 
-                if (!match && searchContent && snapshot.storagePath) {
+                if (!match && searchContent && isSafeBlobName(snapshot.storagePath)) {
                     try {
                         const blobUri = vscode.Uri.joinPath(root, snapshot.storagePath);
                         const data = await vscode.workspace.fs.readFile(blobUri);
