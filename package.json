@@ -120,7 +120,8 @@
         "chronos.ai.apiKey": {
           "type": "string",
           "default": "",
-          "description": "Google Gemini API Key for AI features."
+          "scope": "application",
+          "description": "Google Gemini API Key for AI features. Set it in User settings; a workspace cannot override it."
         },
         "chronos.ai.model": {
           "type": "string",

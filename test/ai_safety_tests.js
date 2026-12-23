@@ -153,12 +153,20 @@ async function testCommitDraft() {
     }
 }
 
+// A repository's .vscode/settings.json must not be able to swap in its own key
+// and receive the user's diffs under it.
+function testApiKeyIsNotWorkspaceSettable() {
+    const setting = require('../package.json').contributes.configuration.properties['chronos.ai.apiKey'];
+    check(setting.scope === 'application', 'The API key is a User-only setting.', `Scope is ${setting.scope}.`);
+}
+
 (async () => {
     console.log = () => {};
     console.warn = () => {};
     console.error = () => {};
     try {
         testCompaction();
+        testApiKeyIsNotWorkspaceSettable();
         await testFailuresAreNotAnswers();
         await testCaptureDoesNotWait();
         await testCommitDraft();
