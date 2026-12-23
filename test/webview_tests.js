@@ -179,6 +179,7 @@ async function testLocalButtons(kind, jetBrains) {
     }
     check(page.$('#explanationText').textContent === '<b>because</b>', 'the explanation is shown as text');
     check(page.all('.row').length === 3, 'the new label appears in the list');
+    check(!page.$(`${row('l')} .btn-compare`) && !!page.$(`${row('s1')} .btn-compare`), 'an entry without content offers no comparison');
     check(page.$(action('pin')).textContent === 'Unpin', 'the pin state is reflected');
     check(page.$(action('compareWithCurrent')).hidden, 'the Git-only button is hidden');
 

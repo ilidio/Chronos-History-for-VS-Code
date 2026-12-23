@@ -10,7 +10,7 @@ button.active { background: var(--vscode-textLink-foreground); }
 .spacer, #diffPath { flex: 1; }
 #banner { background: var(--vscode-editorInfo-background, var(--vscode-editor-lineHighlightBackground)); color: var(--vscode-editorInfo-foreground); }
 #main { flex: 1; display: flex; flex-direction: column; min-height: 0; }
-#preview { display: flex; flex-direction: column; min-height: 0; }
+#preview { display: flex; flex-direction: column; min-height: 0; overflow: auto; }
 body.has-diff #preview { flex: 1; }
 #history { flex: 1; overflow: auto; min-height: 80px; }
 body.pos-bottom #preview { order: 2; border-top: 1px solid var(--vscode-panel-border); }
@@ -20,7 +20,7 @@ body.pos-right.has-selection #preview { flex: 1; min-width: 0; }
 #info { font-size: 0.85em; font-weight: bold; opacity: 0.8; }
 #explanation { margin: 6px 8px; padding: 8px; border-radius: 4px; background: var(--vscode-editor-lineHighlightBackground); font-size: 0.85em; white-space: pre-wrap; max-height: 40vh; overflow: auto; }
 #btnCloseExplanation { float: right; }
-#diff { flex: 1; display: flex; flex-direction: column; min-height: 160px; }
+#diff { flex: 1; display: flex; flex-direction: column; min-height: 90px; }
 #diffTag { font-size: 0.75em; font-weight: bold; padding: 1px 4px; border-radius: 2px; background: var(--vscode-badge-background); color: var(--vscode-badge-foreground); }
 #diffTitle { font-size: 0.85em; font-weight: bold; }
 #diffPath { font-family: var(--vscode-editor-font-family); font-size: 0.8em; opacity: 0.7; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

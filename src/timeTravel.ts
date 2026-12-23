@@ -36,7 +36,7 @@ export class ProjectRestorer {
         if (!selected) return;
 
         const confirm = await vscode.window.showWarningMessage(
-            `Restore the project's files to ${selected.label}? Files with history from then are overwritten; their current content is saved to history first. Files with no history from then are left as they are.`,
+            `Restore the project's files to ${new Date(selected.timestamp).toLocaleString()}? Files with history from then are overwritten; their current content is saved to history first. Files with no history from then are left as they are.`,
             { modal: true },
             'Restore'
         );

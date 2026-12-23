@@ -14,6 +14,8 @@
     const idOf = item => item.id || item.hash;
     const timeOf = item => item.timestamp || Date.parse(item.date) || 0;
     const itemById = id => state.items.find(i => idOf(i) === id);
+    // Labels and lost blobs have nothing to show, restore or compare.
+    const hasContent = item => state.mode === 'git' || (!!item.storagePath && !item.contentMissing);
     const send = (command, extra) => vscode.postMessage(Object.assign({ command }, extra));
 
     function el(tag, className, text) {
@@ -97,7 +99,7 @@
             decorate(tr, item);
             for (const [column] of COLUMNS[state.mode]) tr.appendChild(el('td', '', CELL[column](item)));
             const td = el('td');
-            td.appendChild(compareButton(item));
+            if (hasContent(item)) td.appendChild(compareButton(item));
             tr.appendChild(td);
             $('rows').appendChild(tr);
         }
@@ -114,7 +116,7 @@
             if (item.linesAdded) head.appendChild(el('span', 'plus', '+' + item.linesAdded));
             if (item.linesDeleted) head.appendChild(el('span', 'minus', '-' + item.linesDeleted));
             head.appendChild(el('span', 'spacer'));
-            head.appendChild(compareButton(item));
+            if (hasContent(item)) head.appendChild(compareButton(item));
             card.appendChild(head);
             card.appendChild(el('div', '', describe(item)));
             $('cards').appendChild(card);
@@ -155,11 +157,11 @@
         document.body.classList.toggle('has-selection', !!item);
         if (!item) return;
         const git = state.mode === 'git';
-        const hasContent = git || (!!item.storagePath && !item.contentMissing);
+        const stored = hasContent(item);
         $('info').textContent = git ? CELL.version(item) + ' - ' + item.author : new Date(item.timestamp).toLocaleString();
         for (const button of bar.querySelectorAll('button[data-command]')) {
             const command = button.dataset.command;
-            let visible = true, enabled = hasContent, title = '';
+            let visible = true, enabled = stored, title = '';
             if (['restore', 'compareWithActive', 'label', 'pin', 'share'].includes(command)) visible = !git;
             if (command === 'compareWithCurrent') visible = git;
             if (command === 'label') enabled = !!(state.filePath || item.filePath);
@@ -228,7 +230,7 @@
     // ── session replay ────────────────────────────────────────────────────
     function steps() {
         return (state.results || state.items)
-            .filter(i => state.mode === 'git' || (!!i.storagePath && !i.contentMissing))
+            .filter(hasContent)
             .sort((a, b) => timeOf(a) - timeOf(b));
     }
 
