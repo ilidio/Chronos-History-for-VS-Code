@@ -166,7 +166,8 @@ rules hold:
 - **An imported index is untrusted input.** `storagePath` must pass
   `isSafeBlobName()` wherever it is used to read or delete, and imported file
   paths must stay inside the workspace.
-- **Index mutations and cache reloads run through `exclusive()`.** It is not
+- **Index mutations and cache reloads run through `exclusive()`, and index
+  writes are atomic** (temp file plus rename, safe across windows). It is not
   re-entrant. Imports merge through `mergeSnapshots()`, never by writing
   `index.json` directly.
 - **Project views see only their own indices plus the unowned root one**
