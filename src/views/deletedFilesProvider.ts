@@ -36,7 +36,7 @@ export class DeletedFileItem extends vscode.TreeItem {
         this.command = {
             command: 'chronos.previewDeletedFile',
             title: 'Preview',
-            arguments: [this.filePath]
+            arguments: [this]
         };
     }
 }

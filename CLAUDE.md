@@ -159,7 +159,21 @@ rules hold:
   content is present, judged by path only: a storage folder whose name looks
   like a UUID says nothing about what a snapshot records.
 
-Regressions for all of this live in `test/data_loss_tests.js`.
+- **Restore never deletes.** A file with no snapshot at the chosen time is left
+  alone (baselines are taken on first open and old snapshots expire, so
+  "no history then" is not "did not exist then"), and whatever is about to be
+  overwritten goes through `preserveContent()` first.
+- **An imported index is untrusted input.** `storagePath` must pass
+  `isSafeBlobName()` wherever it is used to read or delete, and imported file
+  paths must stay inside the workspace.
+- **Index mutations and cache reloads run through `exclusive()`.** It is not
+  re-entrant. Imports merge through `mergeSnapshots()`, never by writing
+  `index.json` directly.
+- **Project views see only their own indices plus the unowned root one**
+  (`getVisibleIndexKeys()`), never another project's in a shared store.
+
+Regressions for all of this live in `test/data_loss_tests.js` and
+`test/restore_import_tests.js`.
 
 ## Dependencies
 

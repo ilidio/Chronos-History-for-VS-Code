@@ -36,7 +36,7 @@ export class ProjectRestorer {
         if (!selected) return;
 
         const confirm = await vscode.window.showWarningMessage(
-            `Are you sure you want to restore the ENTIRE project to ${selected.label}? Current changes will be overwritten.`,
+            `Restore the project's files to ${selected.label}? Files with history from then are overwritten; their current content is saved to history first. Files with no history from then are left as they are.`,
             { modal: true },
             'Restore'
         );
@@ -47,73 +47,85 @@ export class ProjectRestorer {
     }
 
     private async performRestore(targetTime: number) {
-        if (!vscode.workspace.workspaceFolders) return;
-        const rootUri = vscode.workspace.workspaceFolders[0].uri;
+        const folders = vscode.workspace.workspaceFolders;
+        if (!folders) return;
 
-        const snapshots = await this.storage.getProjectHistory();
-        const files = new Set(snapshots.map(s => s.filePath));
-        
         await vscode.window.withProgress({
             location: vscode.ProgressLocation.Notification,
             title: "Restoring Project...",
             cancellable: false
         }, async (progress) => {
-            let restoredCount = 0;
-            const total = files.size;
-            
-            for (const file of files) {
-                if (!file) continue;
-                
-                // Find latest snapshot for this file <= targetTime
-                const fileSnapshots = snapshots
-                    .filter(s => s.filePath === file && s.timestamp <= targetTime)
-                    .sort((a, b) => b.timestamp - a.timestamp);
+            let restored = 0;
+            const untouched: string[] = [];
+            const skipped: string[] = [];
 
-                const targetSnapshot = fileSnapshots[0];
-                const fileUri = vscode.Uri.joinPath(rootUri, file);
+            // Each folder is restored from its own history: the same relative
+            // path in another folder is another file.
+            for (const folder of folders) {
+                const history = await this.storage.getFolderHistory(folder.uri);
+                const files = new Set(history.map(s => s.filePath));
 
-                if (targetSnapshot) {
-                    if (targetSnapshot.eventType === 'delete') {
-                        // If the last event before targetTime was a delete, ensure file is deleted
-                        try {
-                            await vscode.workspace.fs.delete(fileUri);
-                        } catch (e) {
-                            // Ignore if already deleted
-                        }
-                    } else if (targetSnapshot.storagePath) {
-                        // Restore content
-                        try {
-                            const snapshotUri = await this.storage.getSnapshotUri(targetSnapshot, fileUri);
-                            const content = await vscode.workspace.fs.readFile(snapshotUri);
-                            
-                            // Ensure directory exists
-                            const dir = path.dirname(fileUri.fsPath);
-                            if (!require('fs').existsSync(dir)) {
-                                await vscode.workspace.fs.createDirectory(vscode.Uri.file(dir));
-                            }
-                            
-                            await vscode.workspace.fs.writeFile(fileUri, content);
-                            restoredCount++;
-                        } catch (e) {
-                            console.error(`Failed to restore ${file}:`, e);
-                        }
+                for (const file of files) {
+                    // Never follow a recorded path out of the folder.
+                    if (!file || path.isAbsolute(file) || file.split(/[\\/]/).includes('..')) continue;
+                    progress.report({ increment: (1 / files.size / folders.length) * 100, message: `Restoring ${file}...` });
+
+                    // Newest first; labels of the "Deleted:" kind hold no content.
+                    const target = history.find(s => s.filePath === file && s.timestamp <= targetTime && !!s.storagePath);
+                    if (!target) {
+                        // Not in history at that time is not the same as not
+                        // existing then: baselines are taken on first open, and
+                        // old snapshots expire. So the file stays.
+                        untouched.push(file);
+                        continue;
                     }
-                } else {
-                    // No snapshot before targetTime exists for this file. 
-                    // This implies the file was created AFTER targetTime.
-                    // Strictly speaking, we should delete it to match state at T.
-                    // However, that might be too destructive. Let's just ignore it or maybe warn?
-                    // "Time Travel" usually implies exact state match.
-                    // Let's delete it if it exists.
+
+                    const fileUri = vscode.Uri.joinPath(folder.uri, file);
                     try {
-                        await vscode.workspace.fs.delete(fileUri);
-                    } catch (e) {}
+                        if (vscode.workspace.textDocuments.some(d => d.isDirty && d.uri.fsPath === fileUri.fsPath)) {
+                            skipped.push(`${file} (unsaved changes)`);
+                            continue;
+                        }
+
+                        const content = await vscode.workspace.fs.readFile(await this.storage.getSnapshotUri(target, fileUri));
+
+                        let current: Uint8Array | undefined;
+                        try {
+                            current = await vscode.workspace.fs.readFile(fileUri);
+                        } catch (e) {
+                            if (await exists(fileUri)) throw e;
+                        }
+                        if (current) {
+                            if (Buffer.from(current).equals(Buffer.from(content))) continue;
+                            await this.storage.preserveContent(fileUri, current, 'Before project restore');
+                        } else {
+                            await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(fileUri.fsPath)));
+                        }
+
+                        await vscode.workspace.fs.writeFile(fileUri, content);
+                        restored++;
+                    } catch (e) {
+                        console.error(`Failed to restore ${file}:`, e);
+                        skipped.push(file);
+                    }
                 }
-                
-                progress.report({ increment: (1 / total) * 100, message: `Restoring ${file}...` });
             }
-            
-            vscode.window.showInformationMessage(`Project restored to state at ${new Date(targetTime).toLocaleString()}. (${restoredCount} files modified)`);
+
+            const notes: string[] = [];
+            if (untouched.length > 0) notes.push(`${untouched.length} with no history from then left as they are`);
+            if (skipped.length > 0) notes.push(`not restored: ${skipped.join(', ')}`);
+            vscode.window.showInformationMessage(
+                `Project restored to state at ${new Date(targetTime).toLocaleString()}. ${restored} files modified${notes.length ? '; ' + notes.join('; ') : ''}.`
+            );
         });
+    }
+}
+
+async function exists(uri: vscode.Uri): Promise<boolean> {
+    try {
+        await vscode.workspace.fs.stat(uri);
+        return true;
+    } catch (e) {
+        return false;
     }
 }
