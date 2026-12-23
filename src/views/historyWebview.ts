@@ -762,7 +762,7 @@ export class HistoryViewProvider {
                 const el = document.getElementById('list'); el.innerHTML = '';
                 commits.sort((a, b) => {
                     let valA, valB;
-                    if (currentSort.column === 'date') { valA = new Date(a.item.date).getTime(); valB = new Date(b.item.date).getTime(); }
+                    if (currentSort.column === 'date') { valA = a.item.timestamp || new Date(a.item.date).getTime(); valB = b.item.timestamp || new Date(b.item.date).getTime(); }
                     else if (currentSort.column === 'hash') { valA = a.item.hash; valB = b.item.hash; }
                     else if (currentSort.column === 'author') { valA = a.item.author; valB = b.item.author; }
                     else { valA = a.item.message; valB = b.item.message; }

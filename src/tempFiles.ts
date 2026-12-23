@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import * as os from 'os';
 import * as path from 'path';
 
@@ -34,4 +35,14 @@ export function isChronosTempPath(filePath: string): boolean {
 export function isUnder(parent: string, child: string): boolean {
     const rel = path.relative(path.normalize(parent), path.normalize(child));
     return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+/**
+ * Name for a temporary showing one version of `sourcePath`. It carries the file's
+ * name and a hash of its full path: with the version alone, the diff of a second
+ * file overwrote the content still open in the first one's.
+ */
+export function tempFileName(version: string, sourcePath: string): string {
+    const origin = createHash('sha1').update(sourcePath).digest('hex').slice(0, 8);
+    return `${version.replace(/[\/\\]/g, '_')}_${origin}_${path.basename(sourcePath)}`;
 }

@@ -116,4 +116,11 @@ if [ $? -ne 0 ]; then
     exit 1
 fi
 
+echo "🧪 Running Git Repository Layout Tests (real git)..."
+node test/git_repository_layout_tests.js
+if [ $? -ne 0 ]; then
+    echo "❌ Git repository layout tests failed!"
+    exit 1
+fi
+
 echo "✅ All tests passed successfully!"
