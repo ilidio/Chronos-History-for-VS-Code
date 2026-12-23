@@ -7,6 +7,8 @@ import { HistoryManager } from './historyManager';
 import { HistoryFilter, previousContentSnapshot, RangeAnchor } from './historyFilter';
 import { HistoryViewProvider } from './views/historyWebview';
 import { HistoryPanelProvider } from './views/historyPanelProvider';
+import { HistorySession, localSession, gitSession } from './views/historySession';
+import { createHistoryActions } from './historyActions';
 import { GraphViewProvider } from './views/graphWebview';
 import { DeletedFilesProvider, DeletedFileItem } from './views/deletedFilesProvider';
 import { ActivityProvider } from './views/activityProvider';
@@ -47,8 +49,6 @@ export function activate(context: vscode.ExtensionContext) {
         outputChannel.appendLine('Activating Chronos History Extension...');
 
         storage = new HistoryStorage(context, outputChannel);
-        viewProvider = new HistoryViewProvider(context.extensionUri, outputChannel);
-        panelProvider = new HistoryPanelProvider(context.extensionUri);
         graphViewProvider = new GraphViewProvider(context.extensionUri);
         gitService = new GitService();
         aiService = new AIService();
@@ -56,6 +56,13 @@ export function activate(context: vscode.ExtensionContext) {
         
         manager = new HistoryManager(context, storage, gitService, gitIgnoreService); // Pass to HistoryManager
         
+        const actions = createHistoryActions({
+            storage, manager, gitService, aiService,
+            resolvePath: snapshot => resolveSnapshotUri(snapshot.filePath, snapshot.id)
+        });
+        viewProvider = new HistoryViewProvider(context.extensionUri, actions);
+        panelProvider = new HistoryPanelProvider(context.extensionUri, actions);
+
         historyFilter = new HistoryFilter(storage, gitService);
         deletedFilesProvider = new DeletedFilesProvider(manager, storage);
         activityProvider = new ActivityProvider(storage);
@@ -298,9 +305,7 @@ export function activate(context: vscode.ExtensionContext) {
             vscode.commands.registerCommand('chronos.exportHistory', exportHistory),
             vscode.commands.registerCommand('chronos.importHistory', importHistory),
             vscode.commands.registerCommand('chronos.shareSnapshot', shareSnapshot),
-            vscode.commands.registerCommand('chronos.importShared', importHistory),
-            vscode.commands.registerCommand('chronos.explainSnapshot', (s) => explainSnapshot(s)),
-            vscode.commands.registerCommand('chronos.explainCommit', (c) => explainGitCommit(c))
+            vscode.commands.registerCommand('chronos.importShared', importHistory)
         );
 
         // Refresh views when files change
@@ -534,13 +539,26 @@ async function openDiffGitCurrent(commit: GitCommit, filePath: string, selection
     }
 }
 
-async function restoreDeletedFile(item: DeletedFileItem) {
-    if (!vscode.workspace.workspaceFolders || !item?.filePath) return;
+/** The deleted file a command is about: the tree item's, or one picked. */
+async function deletedPath(item: DeletedFileItem | undefined, placeHolder: string): Promise<string | undefined> {
+    if (item?.filePath) return item.filePath;
+    const deleted = await manager.getDeletedFiles();
+    if (deleted.length === 0) {
+        vscode.window.showInformationMessage('Chronos: no deleted files in history.');
+        return undefined;
+    }
+    return vscode.window.showQuickPick(deleted, { placeHolder });
+}
+
+async function restoreDeletedFile(item?: DeletedFileItem) {
+    if (!vscode.workspace.workspaceFolders) return;
+    const filePath = await deletedPath(item, 'Restore which deleted file?');
+    if (!filePath) return;
     try {
-        const uri = await manager.resolveDeleted(item.filePath) ?? resolveSnapshotUri(item.filePath);
+        const uri = await manager.resolveDeleted(filePath) ?? resolveSnapshotUri(filePath);
         const restored = await manager.restoreDeletedFile(uri);
         if (!restored) {
-            vscode.window.showWarningMessage(`Chronos: no stored content for ${item.filePath}.`);
+            vscode.window.showWarningMessage(`Chronos: no stored content for ${filePath}.`);
             return;
         }
         deletedFilesProvider.refresh();
@@ -549,13 +567,15 @@ async function restoreDeletedFile(item: DeletedFileItem) {
     }
 }
 
-async function previewDeletedFile(item: DeletedFileItem) {
-    if (!vscode.workspace.workspaceFolders || !item?.filePath) return;
+async function previewDeletedFile(item?: DeletedFileItem) {
+    if (!vscode.workspace.workspaceFolders) return;
+    const filePath = await deletedPath(item, 'Preview which deleted file?');
+    if (!filePath) return;
     try {
-        const uri = await manager.resolveDeleted(item.filePath) ?? resolveSnapshotUri(item.filePath);
+        const uri = await manager.resolveDeleted(filePath) ?? resolveSnapshotUri(filePath);
         const latest = await manager.getLatestContent(uri);
         if (!latest) {
-            vscode.window.showWarningMessage(`Chronos: no stored content for ${item.filePath}.`);
+            vscode.window.showWarningMessage(`Chronos: no stored content for ${filePath}.`);
             return;
         }
         const doc = await vscode.workspace.openTextDocument(latest.uri);
@@ -658,29 +678,16 @@ async function showHistory(uri?: vscode.Uri, selection?: vscode.Range) {
     if (!uri) return;
     selection = asRange(selection);
     const history = await storage.getHistoryForFile(uri);
-    const clustered = manager.clusterSnapshots(history);
+    present(localSession(manager.clusterSnapshots(history), uri.fsPath, selection));
+}
 
+/** Shows a list wherever `chronos.viewMode` says. */
+function present(session: HistorySession) {
     if (vscode.workspace.getConfiguration('chronos').get('viewMode') === 'panel') {
-        panelProvider.showLocalHistory(clustered, uri.fsPath, selection, aiService.isConfigured());
+        panelProvider.show(session);
         vscode.commands.executeCommand('chronos.historyPanel.focus');
     } else {
-        viewProvider.show(
-            clustered, 
-            uri, 
-            (s: Snapshot) => getDiffForSnapshot(s, uri), 
-            selection, 
-            (q: string, sc: boolean) => storage.search(q, sc), 
-            (s: Snapshot) => explainSnapshot(s, uri), 
-            (q: string) => manager.semanticSearch(q), 
-            (id: string) => manager.togglePin(id), 
-            (s1: Snapshot, s2: Snapshot) => compareSnapshots(s1, s2),
-            async (name: string, filePath: string) => {
-                await manager.putLabel(name, '', undefined, filePath);
-                const updatedHistory = await storage.getHistoryForFile(vscode.Uri.file(filePath));
-                viewProvider.updateSnapshots(manager.clusterSnapshots(updatedHistory));
-            },
-            aiService.isConfigured()
-        );
+        viewProvider.show(session);
     }
 }
 
@@ -770,12 +777,7 @@ async function showLocalHistoryForRange(editor: vscode.TextEditor, range: vscode
             );
         }
 
-        if (vscode.workspace.getConfiguration('chronos').get('viewMode') === 'panel') {
-            panelProvider.showLocalHistory(filtered, uri.fsPath, range, aiService.isConfigured());
-            vscode.commands.executeCommand('chronos.historyPanel.focus');
-        } else {
-            viewProvider.show(filtered, uri, (s: Snapshot) => getDiffForSnapshot(s, uri), range, (q: string, sc: boolean) => storage.search(q, sc), (s: Snapshot) => explainSnapshot(s, uri), (q: string) => manager.semanticSearch(q), (id: string) => manager.togglePin(id), (s1: Snapshot, s2: Snapshot) => compareSnapshots(s1, s2), undefined, aiService.isConfigured());
-        }
+        present(localSession(filtered, uri.fsPath, range));
     } catch (e) {
         vscode.window.showErrorMessage('Failed to show selection history: ' + e);
     }
@@ -835,27 +837,19 @@ function announceContext(context: ResolvedContext) {
 async function showProjectHistory() {
     await ensureStorage();
     const history = await storage.getProjectHistory();
-    const clustered = manager.clusterSnapshots(history);
-    viewProvider.show(clustered, undefined, (s: Snapshot) => getDiffForSnapshot(s, undefined), undefined, (q: string, sc: boolean) => storage.search(q, sc), undefined, (q: string) => manager.semanticSearch(q), (id: string) => manager.togglePin(id), (s1: Snapshot, s2: Snapshot) => compareSnapshots(s1, s2), undefined, aiService.isConfigured());
+    viewProvider.show(localSession(manager.clusterSnapshots(history), ''));
 }
 
 async function showRecentChanges() {
     await ensureStorage();
     const history = await storage.getProjectHistory();
-    viewProvider.show(history.slice(0, 20), undefined, (s: Snapshot) => getDiffForSnapshot(s, undefined), undefined, (q: string, sc: boolean) => storage.search(q, sc), undefined, (q: string) => manager.semanticSearch(q), (id: string) => manager.togglePin(id), (s1: Snapshot, s2: Snapshot) => compareSnapshots(s1, s2), undefined, aiService.isConfigured());
+    viewProvider.show(localSession(history.slice(0, 20), ''));
 }
 
 async function showGraph() {
     await ensureStorage();
     const history = await storage.getProjectHistory();
     graphViewProvider.show(history);
-}
-
-async function explainSnapshot(snapshot: Snapshot, uri?: vscode.Uri): Promise<string> {
-    const unavailable = aiService.explainUnavailableReason();
-    if (unavailable) return unavailable;
-    const diff = await getDiffForSnapshot(snapshot, uri);
-    return await aiService.explainDiff(diff);
 }
 
 async function putLabel() {
@@ -885,13 +879,36 @@ async function saveDiffAsPatch(diffText: string) {
     }
 }
 
-async function compareToCurrent(snapshotId: string, filePath?: string) {
+/** Asks which version of a file is meant, for commands run without one. */
+async function pickSnapshot(uri: vscode.Uri | undefined, placeHolder: string): Promise<Snapshot | undefined> {
+    if (!uri) {
+        vscode.window.showInformationMessage('Chronos: open a file first.');
+        return undefined;
+    }
+    const history = (await storage.getHistoryForFile(uri)).filter(s => !!s.storagePath && !s.contentMissing);
+    if (history.length === 0) {
+        vscode.window.showInformationMessage(`Chronos: no stored versions of ${path.basename(uri.fsPath)}.`);
+        return undefined;
+    }
+    const picked = await vscode.window.showQuickPick(
+        history.map(snapshot => ({
+            label: new Date(snapshot.timestamp).toLocaleString(),
+            description: snapshot.label || snapshot.eventType,
+            snapshot
+        })),
+        { placeHolder }
+    );
+    return picked?.snapshot;
+}
+
+async function compareToCurrent(snapshotId?: string, filePath?: string) {
     await ensureStorage();
     let fileUri: vscode.Uri | undefined;
     if (filePath) fileUri = resolveSnapshotUri(filePath, snapshotId);
     if (!fileUri) fileUri = vscode.window.activeTextEditor?.document.uri;
-    if (!fileUri) return;
-    
+    if (!snapshotId) snapshotId = (await pickSnapshot(fileUri, 'Compare which version with the current file?'))?.id;
+    if (!fileUri || !snapshotId) return;
+
     const history = await storage.getHistoryForFile(fileUri);
     const snapshot = history.find(s => s.id === snapshotId);
     if (!snapshot) return;
@@ -907,7 +924,7 @@ async function compareToCurrent(snapshotId: string, filePath?: string) {
     }
 }
 
-async function compareWithActive(snapshot: Snapshot) {
+async function compareWithActive(snapshot?: Snapshot) {
     await ensureStorage();
     const activeEditor = vscode.window.activeTextEditor;
     if (!activeEditor) {
@@ -915,6 +932,8 @@ async function compareWithActive(snapshot: Snapshot) {
         return;
     }
     const targetUri = activeEditor.document.uri;
+    if (!snapshot?.id) snapshot = await pickSnapshot(targetUri, 'Compare which version with the active editor?');
+    if (!snapshot) return;
 
     const originalUri = resolveSnapshotUri(snapshot.filePath, snapshot.id);
 
@@ -932,48 +951,38 @@ async function compareWithActive(snapshot: Snapshot) {
     }
 }
 
-async function restoreSnapshot(snapshotId: string, filePath?: string) {
+async function restoreSnapshot(snapshotId?: string, filePath?: string) {
     await ensureStorage();
     let fileUri: vscode.Uri | undefined;
     if (filePath) fileUri = resolveSnapshotUri(filePath, snapshotId);
     if (!fileUri) fileUri = vscode.window.activeTextEditor?.document.uri;
-    if (!fileUri) return;
-    const history = await storage.getHistoryForFile(fileUri);
-    const snapshot = history.find(s => s.id === snapshotId);
-    if (!snapshot) return;
-    const snapshotUri = await storage.getSnapshotUri(snapshot, fileUri);
-    const content = await vscode.workspace.fs.readFile(snapshotUri);
-    const doc = await vscode.workspace.openTextDocument(fileUri);
-    await vscode.window.showTextDocument(doc);
-    const edit = new vscode.WorkspaceEdit();
-    edit.replace(fileUri, new vscode.Range(0, 0, doc.lineCount, 0), new TextDecoder().decode(content));
-    await vscode.workspace.applyEdit(edit);
-}
+    if (!snapshotId) snapshotId = (await pickSnapshot(fileUri, 'Restore which version?'))?.id;
+    if (!fileUri || !snapshotId) return;
 
-async function explainGitCommit(commit: GitCommit): Promise<string> {
-    return aiService.explainUnavailableReason() ?? await aiService.explainDiff(commit.diff);
+    try {
+        const history = await storage.getHistoryForFile(fileUri);
+        const snapshot = history.find(s => s.id === snapshotId);
+        if (!snapshot) return;
+        const snapshotUri = await snapshotContentUri(snapshot, fileUri);
+        if (!snapshotUri) return;
+        const content = await vscode.workspace.fs.readFile(snapshotUri);
+        const doc = await vscode.workspace.openTextDocument(fileUri);
+        await vscode.window.showTextDocument(doc);
+        const edit = new vscode.WorkspaceEdit();
+        edit.replace(fileUri, new vscode.Range(0, 0, doc.lineCount, 0), new TextDecoder().decode(content));
+        await vscode.workspace.applyEdit(edit);
+    } catch (e) {
+        vscode.window.showErrorMessage('Failed to restore: ' + e);
+    }
 }
 
 async function showGitHistory() {
     const editor = vscode.window.activeTextEditor;
     if (!editor) return;
     try {
-        const commits = await gitService.getHistoryForFile(editor.document.uri.fsPath, getGitHistoryConfig());
-        if (commits.length > 0) {
-            if (vscode.workspace.getConfiguration('chronos').get('viewMode') === 'panel') {
-                panelProvider.showGitHistory(commits, editor.document.uri.fsPath, undefined, aiService.isConfigured());
-                vscode.commands.executeCommand('chronos.historyPanel.focus');
-            } else {
-                viewProvider.showGit(
-                    commits, 
-                    editor.document.uri.fsPath, 
-                    undefined,
-                    (c: GitCommit) => explainGitCommit(c),
-                    (h1: string, h2: string) => gitService.getCommitDiff(h1, h2, editor.document.uri.fsPath),
-                    aiService.isConfigured()
-                );
-            }
-        }
+        const filePath = editor.document.uri.fsPath;
+        const commits = await gitService.getHistoryForFile(filePath, getGitHistoryConfig());
+        if (commits.length > 0) present(gitSession(commits, filePath));
     } catch (e) {
         vscode.window.showErrorMessage('Failed to show git history: ' + e);
     }
@@ -1117,19 +1126,7 @@ function tellAboutTruncation(message: string): void {
 }
 
 function presentGitHistory(commits: GitCommit[], filePath: string, range?: ViewRange) {
-    if (vscode.workspace.getConfiguration('chronos').get('viewMode') === 'panel') {
-        panelProvider.showGitHistory(commits, filePath, range, aiService.isConfigured());
-        vscode.commands.executeCommand('chronos.historyPanel.focus');
-        return;
-    }
-    viewProvider.showGit(
-        commits, 
-        filePath, 
-        range,
-        (c: GitCommit) => explainGitCommit(c),
-        (h1: string, h2: string) => gitService.getCommitDiff(h1, h2, filePath),
-        aiService.isConfigured()
-    );
+    present(gitSession(commits, filePath, range));
 }
 
 /**
@@ -1338,7 +1335,10 @@ async function importHistory() {
     }
 }
 
-async function shareSnapshot(snapshot: Snapshot) {
+async function shareSnapshot(snapshot?: Snapshot) {
+    await ensureStorage();
+    if (!snapshot?.id) snapshot = await pickSnapshot(vscode.window.activeTextEditor?.document.uri, 'Share which version?');
+    if (!snapshot) return;
     const defaultName = `snapshot_${snapshot.id.substring(0,8)}.chronos`;
     const uri = await vscode.window.showSaveDialog({
         defaultUri: vscode.Uri.file(defaultName),

@@ -534,8 +534,9 @@ export class HistoryManager {
         return '';
     }
 
-    public async semanticSearch(query: string): Promise<Snapshot[]> {
-        const snapshots = await this.storage.getProjectHistory();
+    /** `within` narrows the search to a list already on screen. */
+    public async semanticSearch(query: string, within?: Snapshot[]): Promise<Snapshot[]> {
+        const snapshots = within ?? await this.storage.getProjectHistory();
         const data = snapshots.slice(0, 100).map(s => ({
             id: s.id, 
             label: isSensitivePath(s.filePath) ? s.eventType : (s.label || s.eventType), 

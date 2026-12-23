@@ -1,0 +1,7 @@
+body { margin: 0; padding: 0; background: var(--vscode-editor-background); color: var(--vscode-editor-foreground); font-family: var(--vscode-font-family); overflow: hidden; }
+#network { width: 100vw; height: 100vh; }
+.controls, .legend { position: absolute; z-index: 10; background: var(--vscode-sideBar-background); border: 1px solid var(--vscode-panel-border); border-radius: 4px; padding: 10px; font-size: 0.85em; }
+.controls { top: 10px; left: 10px; }
+.legend { bottom: 20px; right: 10px; }
+button { background: var(--vscode-button-background); color: var(--vscode-button-foreground); border: none; padding: 4px 8px; cursor: pointer; border-radius: 2px; }
+.tip { white-space: pre-line; }
