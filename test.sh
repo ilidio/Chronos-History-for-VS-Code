@@ -116,4 +116,11 @@ if [ $? -ne 0 ]; then
     exit 1
 fi
 
+echo "🧪 Running AI Safety Tests..."
+node test/ai_safety_tests.js
+if [ $? -ne 0 ]; then
+    echo "❌ AI safety tests failed!"
+    exit 1
+fi
+
 echo "✅ All tests passed successfully!"

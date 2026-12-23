@@ -64,7 +64,7 @@ src/
   timeTravel.ts         Restore / time-travel across snapshots
   types.ts              Shared types
   ai/aiService.ts       All Gemini interactions — centralize AI logic here
-  git/gitService.ts     Git command execution (simple-git)
+  git/gitService.ts     Git command execution (spawns the git CLI)
   git/gitIgnoreService.ts  .gitignore-aware filtering
   historyFilter.ts      Snapshot filtering for a line range (content-anchored)
   utils/rangeMapper.ts  Pure diff/line-range maths shared by the above
@@ -179,18 +179,16 @@ Regressions for all of this live in `test/data_loss_tests.js` and
 
 Check `package.json` before adding libraries. Prefer the existing ones:
 
-- `simple-git` — Git operations
-- `date-fns` — date handling
 - `adm-zip` — archives/backups
 - `@google/genai` — Gemini
-- `glob`, `minimatch` — path matching
+- `minimatch` — path matching
 - `uuid`, `vis-network` — IDs and graph rendering
 
 Use only the public VS Code Extension API — no internal/private APIs.
 
 ## AI Integration
 
-All AI logic lives in `src/ai/aiService.ts`. Respect the user's `chronos.ai.*` settings (`apiKey`, `model` default `gemini-2.0-flash`, `language`, and per-feature toggles). Never send API keys or secrets to the model. Truncate diffs to the configured context window (~4000–6000 chars). See `agents.md` for the user-facing AI features (summarizer, explainer, commit architect, changelog writer, etc.).
+All AI logic lives in `src/ai/aiService.ts`. Respect the user's `chronos.ai.*` settings (`apiKey`, `model` default `models/gemini-3-flash-preview`, `language`, and per-feature toggles). Never send API keys or secrets to the model. Diffs go through `compactDiff()` (`src/ai/promptSafety.ts`), which keeps the changed hunks within 4000–10000 chars and withholds credential files. See `agents.md` for the user-facing AI features (summarizer, explainer, commit architect, changelog writer, etc.).
 
 ## Conventions
 

@@ -4,6 +4,7 @@ import { HistoryStorage } from './storage';
 import { ChronosConfig, Snapshot } from './types';
 import { minimatch } from 'minimatch';
 import { AIService } from './ai/aiService';
+import { isSensitivePath } from './ai/promptSafety';
 import { GitService } from './git/gitService';
 import { GitIgnoreService } from './git/gitIgnoreService';
 import { isChronosTempPath } from './tempFiles';
@@ -150,10 +151,15 @@ export class HistoryManager {
         }
     }
 
+    /** Selection labels quote the file, so a credentials file's are not sent. */
+    private sendableLabel(snapshot: Snapshot): string {
+        return (!isSensitivePath(snapshot.filePath) && snapshot.label) || 'Modified';
+    }
+
     private async generateBriefingForSnapshots(snapshots: Snapshot[], title: string) {
         if (snapshots.length < 1) return;
 
-        const summaryData = snapshots.slice(0, 20).map(s => `- ${s.filePath}: ${s.label || 'Modified'}`).join('\n');
+        const summaryData = snapshots.slice(0, 20).map(s => `- ${s.filePath}: ${this.sendableLabel(s)}`).join('\n');
         
         const briefing = await this.aiService.generateDailyBriefing(summaryData);
         if (briefing) {
@@ -219,7 +225,7 @@ export class HistoryManager {
             title: "Generating Changelog Draft...",
             cancellable: false
         }, async () => {
-            const activityData = filtered.slice(0, 50).map(s => `- ${s.filePath}: ${s.label || 'Modified'}`).join('\n');
+            const activityData = filtered.slice(0, 50).map(s => `- ${s.filePath}: ${this.sendableLabel(s)}`).join('\n');
             const changelog = await this.aiService.generateChangelog(activityData);
             
             if (changelog) {
@@ -364,7 +370,7 @@ export class HistoryManager {
         if (this.isExcluded(relativePath)) return;
 
         try {
-            let label = undefined;
+            let changes = '';
             let magnitude = { added: 0, deleted: 0 };
             
             const history = await this.storage.getHistoryForFile(doc.uri);
@@ -381,9 +387,7 @@ export class HistoryManager {
                     const diff = await this.gitService.getDiff(prevPath, doc.fileName);
                     if (diff && diff.trim().length > 0) {
                         magnitude = this.parseMagnitude(diff);
-                        if (this.aiService.isEnabled('smartSummaries')) {
-                            label = await this.aiService.summarizeDiff(diff);
-                        }
+                        changes = diff;
                     }
                 } catch (e) {
                     console.error('[HistoryManager] Could not diff against the previous snapshot:', e);
@@ -393,18 +397,33 @@ export class HistoryManager {
             const result = await this.storage.saveSnapshot(
                 doc,
                 'save',
-                label,
+                undefined,
                 undefined,
                 magnitude.added,
                 magnitude.deleted
             );
 
             if (result) {
-                const msg = label ? `Snapshot: ${label}` : `Snapshot: ${relativePath}`;
-                vscode.window.setStatusBarMessage(msg, 3000);
+                vscode.window.setStatusBarMessage(`Snapshot: ${relativePath}`, 3000);
+                if (changes && this.aiService.isEnabled('smartSummaries')) {
+                    // Not awaited: the content is recorded, and the label
+                    // follows whenever the network answers.
+                    void this.labelWithSummary(result.id, changes);
+                }
             }
         } catch (e) {
             console.error('[HistoryManager] Save failed:', e);
+        }
+    }
+
+    private async labelWithSummary(snapshotId: string, diff: string): Promise<void> {
+        try {
+            const label = await this.aiService.summarizeDiff(diff);
+            if (!label) return;
+            await this.storage.setLabel(snapshotId, label);
+            vscode.window.setStatusBarMessage(`Snapshot: ${label}`, 3000);
+        } catch (e) {
+            console.error('[HistoryManager] Could not label the snapshot:', e);
         }
     }
 
@@ -421,37 +440,58 @@ export class HistoryManager {
 
     public async generateCommitDraft(): Promise<string> {
         if (!vscode.workspace.workspaceFolders) return "";
-        const root = vscode.workspace.workspaceFolders[0].uri.fsPath;
+        const folder = vscode.workspace.workspaceFolders[0];
+        const root = folder.uri.fsPath;
         const lastCommitTime = await this.gitService.getLastCommitTimestamp(root);
-        
-        const history = await this.storage.getProjectHistory();
-        const recentSnapshots = history.filter(s => s.timestamp > lastCommitTime && s.eventType === 'save');
-        
-        if (recentSnapshots.length === 0) return "No changes since last commit.";
 
-        const files = new Set(recentSnapshots.map(s => s.filePath));
+        const history = await this.storage.getFolderHistory(folder.uri);
+        const files = new Set(history
+            .filter(s => s.timestamp > lastCommitTime && s.eventType === 'save' && !path.isAbsolute(s.filePath))
+            .map(s => s.filePath));
+
         let aggregateDiff = "";
-
         for (const file of files) {
-            const fileUri = vscode.Uri.file(path.join(root, file));
-            const fileHistory = recentSnapshots.filter(s => s.filePath === file);
-            if (fileHistory.length > 0) {
-                const oldestInSession = fileHistory[fileHistory.length - 1];
-                const startPath = (await this.storage.getSnapshotUri(oldestInSession, fileUri)).fsPath;
-                const currentPath = fileUri.fsPath;
-                const diff = await this.gitService.getDiff(startPath, currentPath);
-                aggregateDiff += `\nFile: ${file}\n${diff}\n`;
+            try {
+                const diff = await this.diffSinceCommit(root, file);
+                if (diff.trim()) aggregateDiff += `\nFile: ${file}\n${diff}\n`;
+            } catch (e) {
+                console.error(`[HistoryManager] Could not diff ${file}:`, e);
             }
         }
 
+        if (!aggregateDiff) return "No changes since last commit.";
         return await this.aiService.generateCommitMessage(aggregateDiff);
+    }
+
+    /**
+     * A file's changes relative to the last commit. The oldest snapshot since
+     * then already contains the first edit, so it cannot be the baseline.
+     */
+    private async diffSinceCommit(root: string, file: string): Promise<string> {
+        const listed = async (args: string[]) => (await this.gitService.runGit(['ls-files', ...args, '--', file], root)).stdout.trim() !== '';
+        const fullPath = path.join(root, file);
+        const nullPath = process.platform === 'win32' ? 'NUL' : '/dev/null';
+
+        if (await listed([])) {
+            try {
+                return (await this.gitService.runGit(['-c', 'color.ui=false', 'diff', 'HEAD', '--', file], root)).stdout;
+            } catch (e) {
+                // No commit yet: everything is new.
+                return this.gitService.getDiff(nullPath, fullPath);
+            }
+        }
+        // Untracked and not ignored. Ignored files are left out.
+        if (await listed(['--others', '--exclude-standard'])) {
+            return this.gitService.getDiff(nullPath, fullPath);
+        }
+        return '';
     }
 
     public async semanticSearch(query: string): Promise<Snapshot[]> {
         const snapshots = await this.storage.getProjectHistory();
         const data = snapshots.slice(0, 100).map(s => ({
             id: s.id, 
-            label: s.label || s.eventType, 
+            label: isSensitivePath(s.filePath) ? s.eventType : (s.label || s.eventType), 
             path: s.filePath, 
             date: new Date(s.timestamp).toLocaleString() 
         }));

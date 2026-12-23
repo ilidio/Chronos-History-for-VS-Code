@@ -48,14 +48,14 @@ Chronos History integrates Google Gemini to provide semantic understanding of yo
 AI features can be tuned in VS Code Settings (`Ctrl+,`):
 
 - **API Key:** `chronos.ai.apiKey` (Required)
-- **Model:** `chronos.ai.model` (Default: `gemini-2.0-flash`)
+- **Model:** `chronos.ai.model` (Default: `models/gemini-3-flash-preview`)
 - **Language:** `chronos.ai.language` (e.g., English, Spanish, Portuguese)
 - **Toggle Features:** individual toggles for `smartSummaries`, `explainChanges`, `experimentPostMortem`, and `dailyBriefing`.
 
 ## Security & Privacy
 
 - **No Secret Leaking:** Chronos does not send your API keys or credentials to the AI.
-- **Context Limits:** Diffs are truncated to fit within model context windows (typically 4000-6000 characters) to ensure performance and cost-efficiency. Large refactors are summarized based on the most significant chunks.
+- **Context Limits:** Diffs are reduced to their changed hunks (4000-10000 characters) to ensure performance and cost-efficiency. Large refactors are summarized based on the most significant chunks.
 - **Local Control:** All AI calls are triggered by user actions or explicit settings.
 
 ## Developer Tips 💡

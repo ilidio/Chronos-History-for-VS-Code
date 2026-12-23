@@ -34,7 +34,7 @@ A local + Git history tracking system that auto-captures snapshots of file chang
 - **Show Git History** — Git commits for the current file.
 - **Git History for Selection** — `git log -L` on selected lines, with Compare-with-Current.
 - **.gitignore-aware filtering** (`respectGitIgnore`).
-- Built on `simple-git`.
+- Uses the git command line directly.
 
 ## Restore / time travel
 

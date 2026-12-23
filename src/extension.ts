@@ -855,7 +855,8 @@ async function showGraph() {
 }
 
 async function explainSnapshot(snapshot: Snapshot, uri?: vscode.Uri): Promise<string> {
-    if (!aiService.isEnabled('explainChanges')) return "AI Disabled";
+    const unavailable = aiService.explainUnavailableReason();
+    if (unavailable) return unavailable;
     const diff = await getDiffForSnapshot(snapshot, uri);
     return await aiService.explainDiff(diff);
 }
@@ -953,8 +954,7 @@ async function restoreSnapshot(snapshotId: string, filePath?: string) {
 }
 
 async function explainGitCommit(commit: GitCommit): Promise<string> {
-    if (!aiService.isEnabled('explainChanges')) return "AI Disabled";
-    return await aiService.explainDiff(commit.diff);
+    return aiService.explainUnavailableReason() ?? await aiService.explainDiff(commit.diff);
 }
 
 async function showGitHistory() {

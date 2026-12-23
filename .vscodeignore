@@ -16,6 +16,14 @@ scripts/**
 devel_readme.md
 CONTRIBUTING.md
 test_ai_key.js
+CLAUDE.md
+GEMINI.md
+agents.md
+.claude/**
+**/.DS_Store
+.env*
+.gemini.test.json
+**/*secret*
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
