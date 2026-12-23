@@ -18,7 +18,8 @@ import { AIService } from './ai/aiService';
 import { BackupService } from './backup';
 import { ProjectRestorer } from './timeTravel';
 import { Snapshot, GitCommit, GitHistoryConfig, GitRangeHistory } from './types';
-import { getChronosTempDir } from './tempFiles';
+import { getChronosTempDir, tempFileName } from './tempFiles';
+import { asRange } from './utils/rangeMapper';
 import { resolveContextForEditor, ResolvedContext } from './utils/contextResolver';
 import { LineRange, mapRangeBackwards, parseHunks } from './utils/rangeMapper';
 
@@ -133,10 +134,9 @@ export function activate(context: vscode.ExtensionContext) {
                     const historicalContent = await gitService.getFileContentFromBranch(branch, canonicalPath, repoRoot);
                     const currentContent = fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : '';
                     
-                    const ext = path.extname(filePath) || '.txt';
                     const branchSafe = branch.replace(/[\/\\]/g, '_');
-                    const temp1 = await createTempFile(`branch_${branchSafe}_${path.basename(filePath)}${ext}`, historicalContent);
-                    const temp2 = await createTempFile(`current_${path.basename(filePath)}${ext}`, currentContent);
+                    const temp1 = await createTempFile(tempFileName(`branch_${branchSafe}`, filePath), historicalContent);
+                    const temp2 = await createTempFile(tempFileName('current', filePath), currentContent);
                     
                     let diff = await gitService.getDiff(temp1.fsPath, temp2.fsPath);
                     // Standardize diff paths
@@ -164,8 +164,8 @@ export function activate(context: vscode.ExtensionContext) {
                     const snapshotContent = (await vscode.workspace.fs.readFile(snapshotUri)).toString();
                     
                     const branchSafe = branch.replace(/[\/\\]/g, '_');
-                    const temp1 = await createTempFile(`snapshot_${snapshot.id.substring(0,8)}_${path.basename(snapshot.filePath)}`, snapshotContent);
-                    const temp2 = await createTempFile(`branch_${branchSafe}_${path.basename(snapshot.filePath)}`, branchContent);
+                    const temp1 = await createTempFile(tempFileName(`snapshot_${snapshot.id.substring(0,8)}`, fileUri.fsPath), snapshotContent);
+                    const temp2 = await createTempFile(tempFileName(`branch_${branchSafe}`, fileUri.fsPath), branchContent);
                     
                     let diff = await gitService.getDiff(temp1.fsPath, temp2.fsPath);
                     const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -181,11 +181,11 @@ export function activate(context: vscode.ExtensionContext) {
                     const repoRoot = await gitService.getRepoRoot(workspaceFolder.uri.fsPath);
                     const canonicalPath = await gitService.getCanonicalPath(filePath, commit.hash);
                     const branchContent = await gitService.getFileContentFromBranch(branch, canonicalPath, repoRoot);
-                    const { stdout: commitContent } = await gitService.runGit(['show', `${commit.hash}:${canonicalPath}`], repoRoot);
+                    const commitContent = await gitService.getFileAtRevision(commit.hash, canonicalPath, repoRoot);
                     
                     const branchSafe = branch.replace(/[\/\\]/g, '_');
-                    const temp1 = await createTempFile(`commit_${commit.hash.substring(0,7)}_${path.basename(filePath)}`, commitContent);
-                    const temp2 = await createTempFile(`branch_${branchSafe}_${path.basename(filePath)}`, branchContent);
+                    const temp1 = await createTempFile(tempFileName(`commit_${commit.hash.substring(0,7)}`, filePath), commitContent);
+                    const temp2 = await createTempFile(tempFileName(`branch_${branchSafe}`, filePath), branchContent);
                     
                     let diff = await gitService.getDiff(temp1.fsPath, temp2.fsPath);
                     const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -203,7 +203,7 @@ export function activate(context: vscode.ExtensionContext) {
                     const canonicalPath = await gitService.getCanonicalPath(fileUri.fsPath);
                     const branchContent = await gitService.getFileContentFromBranch(branchName, canonicalPath, repoRoot);
                     const snapshotUri = await storage.getSnapshotUri(snapshot, fileUri);
-                    const branchTemp = await createTempFile(`branch_${branchName.replace(/[\/\\]/g, '_')}_${path.basename(fileUri.fsPath)}`, branchContent);
+                    const branchTemp = await createTempFile(tempFileName(`branch_${branchName}`, fileUri.fsPath), branchContent);
                     const title = `${path.basename(fileUri.fsPath)} (Snapshot ${new Date(snapshot.timestamp).toLocaleString()}) ↔ (${branchName})`;
                     await vscode.commands.executeCommand('vscode.diff', snapshotUri, branchTemp, title);
                 } catch (e) { vscode.window.showErrorMessage(`Failed: ${e}`); }
@@ -215,9 +215,9 @@ export function activate(context: vscode.ExtensionContext) {
                     const repoRoot = await gitService.getRepoRoot(workspaceFolder.uri.fsPath);
                     const canonicalPath = await gitService.getCanonicalPath(filePath, commit.hash);
                     const branchContent = await gitService.getFileContentFromBranch(branchName, canonicalPath, repoRoot);
-                    const { stdout: commitContent } = await gitService.runGit(['show', `${commit.hash}:${canonicalPath}`], repoRoot);
-                    const commitTemp = await createTempFile(`commit_${commit.hash.substring(0,7)}_${path.basename(filePath)}`, commitContent);
-                    const branchTemp = await createTempFile(`branch_${branchName.replace(/[\/\\]/g, '_')}_${path.basename(filePath)}`, branchContent);
+                    const commitContent = await gitService.getFileAtRevision(commit.hash, canonicalPath, repoRoot);
+                    const commitTemp = await createTempFile(tempFileName(`commit_${commit.hash.substring(0,7)}`, filePath), commitContent);
+                    const branchTemp = await createTempFile(tempFileName(`branch_${branchName}`, filePath), branchContent);
                     const title = `${path.basename(filePath)} (Commit ${commit.hash.substring(0,7)}) ↔ (${branchName})`;
                     await vscode.commands.executeCommand('vscode.diff', commitTemp, branchTemp, title);
                 } catch (e) { vscode.window.showErrorMessage(`Failed: ${e}`); }
@@ -248,7 +248,7 @@ export function activate(context: vscode.ExtensionContext) {
                     const workspaceFolder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(filePath));
                     if (!workspaceFolder) return commit.diff || '';
                     const canonicalPath = await gitService.getCanonicalPath(filePath, commit.hash);
-                    const { stdout } = await gitService.runGit(['show', '-U999999', '--pretty=format:', commit.hash, '--', canonicalPath], workspaceFolder.uri.fsPath);
+                    const { stdout } = await gitService.runGit(['show', '-U999999', '--pretty=format:', commit.hash, '--', `:(top)${canonicalPath}`], workspaceFolder.uri.fsPath);
                     return stdout;
                 } catch (e) {
                     return commit.diff || '';
@@ -474,7 +474,6 @@ async function openDiffGit(commit: GitCommit, filePath: string, selection?: { st
     const workspaceFolder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(filePath));
     if (!workspaceFolder) return;
 
-    const ext = path.extname(filePath) || '.txt';
     const fileName = path.basename(filePath);
 
     // Both sides are versions of that commit, so the commit's own hunk range is
@@ -487,21 +486,13 @@ async function openDiffGit(commit: GitCommit, filePath: string, selection?: { st
     try {
         const canonicalPath = await gitService.getCanonicalPath(filePath, commit.hash);
         
-        // Get content at current commit
-        const { stdout: currentContent } = await gitService.runGit(['show', `${commit.hash}:${canonicalPath}`], workspaceFolder.uri.fsPath);
-        
-        // Get content at parent commit
-        let parentContent = '';
-        try {
-            const { stdout: pc } = await gitService.runGit(['show', `${commit.hash}^:${canonicalPath}`], workspaceFolder.uri.fsPath);
-            parentContent = pc;
-        } catch (e) {
-            // Might be initial commit
-            parentContent = '';
-        }
+        const cwd = workspaceFolder.uri.fsPath;
+        const currentContent = await gitService.getFileAtRevision(commit.hash, canonicalPath, cwd);
+        // Empty for the first commit and for a file this commit added.
+        const parentContent = await gitService.getFileInParent(commit.hash, canonicalPath, cwd);
 
-        const leftTemp = await createTempFile(`git_${commit.hash.substring(0,7)}_parent${ext}`, parentContent);
-        const rightTemp = await createTempFile(`git_${commit.hash.substring(0,7)}${ext}`, currentContent);
+        const leftTemp = await createTempFile(tempFileName(`git_${commit.hash.substring(0,7)}_parent`, filePath), parentContent);
+        const rightTemp = await createTempFile(tempFileName(`git_${commit.hash.substring(0,7)}`, filePath), currentContent);
         
         const title = `${fileName} (Parent) ↔ ${fileName} (${commit.hash.substring(0, 7)})`;
         await vscode.commands.executeCommand('vscode.diff', leftTemp, rightTemp, title, diffOptions);
@@ -512,7 +503,6 @@ async function openDiffGit(commit: GitCommit, filePath: string, selection?: { st
 
 async function openDiffGitCurrent(commit: GitCommit, filePath: string, selection?: ViewRange) {
     if (!commit) return;
-    const ext = path.extname(filePath) || '.txt';
     const fileName = path.basename(filePath);
     const workspaceFolder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(filePath));
     if (!workspaceFolder) return;
@@ -531,10 +521,10 @@ async function openDiffGitCurrent(commit: GitCommit, filePath: string, selection
     try {
         // 1. Get historical version content
         const canonicalPath = await gitService.getCanonicalPath(filePath, commit.hash);
-        const { stdout: historicalContent } = await gitService.runGit(['show', `${commit.hash}:${canonicalPath}`], workspaceFolder.uri.fsPath);
+        const historicalContent = await gitService.getFileAtRevision(commit.hash, canonicalPath, workspaceFolder.uri.fsPath);
         
         // 2. We always show the full file content for better context
-        const leftTemp = await createTempFile(`git_${commit.hash.substring(0,7)}${ext}`, historicalContent);
+        const leftTemp = await createTempFile(tempFileName(`git_${commit.hash.substring(0,7)}`, filePath), historicalContent);
         const title = `${fileName} (${commit.hash.substring(0, 7)}) ↔ ${fileName} (Current)`;
         
         // Use vscode.diff with the full file URI to allow editing of the current file
@@ -666,6 +656,7 @@ async function showHistory(uri?: vscode.Uri, selection?: vscode.Range) {
     await ensureStorage();
     if (!uri) uri = vscode.window.activeTextEditor?.document.uri;
     if (!uri) return;
+    selection = asRange(selection);
     const history = await storage.getHistoryForFile(uri);
     const clustered = manager.clusterSnapshots(history);
 
@@ -967,7 +958,7 @@ async function showGitHistory() {
     const editor = vscode.window.activeTextEditor;
     if (!editor) return;
     try {
-        const commits = await gitService.getHistoryForFile(editor.document.uri.fsPath, { maxCommits: 100, followRenames: true, dateFormat: 'yyyy-MM-dd HH:mm' });
+        const commits = await gitService.getHistoryForFile(editor.document.uri.fsPath, getGitHistoryConfig());
         if (commits.length > 0) {
             if (vscode.workspace.getConfiguration('chronos').get('viewMode') === 'panel') {
                 panelProvider.showGitHistory(commits, editor.document.uri.fsPath, undefined, aiService.isConfigured());
@@ -978,7 +969,7 @@ async function showGitHistory() {
                     editor.document.uri.fsPath, 
                     undefined,
                     (c: GitCommit) => explainGitCommit(c),
-                    (h1: string, h2: string) => gitService.getCommitDiff(h1, h2, editor.document.uri.fsPath, -1, -1), // -1, -1 signals whole file
+                    (h1: string, h2: string) => gitService.getCommitDiff(h1, h2, editor.document.uri.fsPath),
                     aiService.isConfigured()
                 );
             }
@@ -1004,7 +995,14 @@ async function gitHistoryForContext() {
     await showGitHistoryForRange(editor, context.startLine, context.endLine, context.anchor.namePath);
 }
 
-const GIT_HISTORY_CONFIG: GitHistoryConfig = { maxCommits: 100, followRenames: true, dateFormat: 'yyyy-MM-dd HH:mm' };
+function getGitHistoryConfig(): GitHistoryConfig {
+    const config = vscode.workspace.getConfiguration('gitHistory.selection');
+    return {
+        maxCommits: config.get('maxCommits', 100),
+        followRenames: config.get('followRenames', true),
+        dateFormat: config.get('dateFormat', 'yyyy-MM-dd HH:mm')
+    };
+}
 
 /**
  * Shared path for "Git History for Selection" and "Git History for Context":
@@ -1018,7 +1016,7 @@ async function showGitHistoryForRange(editor: vscode.TextEditor, startLine: numb
     const headRange = await mapRangeToHead(editor.document, { startLine, endLine });
     const range: ViewRange = { ...headRange, bufferStartLine: startLine, bufferEndLine: endLine };
     try {
-        const history = await gitService.getHistoryForSelection(filePath, range.startLine, range.endLine, GIT_HISTORY_CONFIG);
+        const history = await gitService.getHistoryForSelection(filePath, range.startLine, range.endLine, getGitHistoryConfig());
 
         if (history.failure) {
             // Git could not answer. Saying "no history" here would be a lie.
@@ -1129,8 +1127,7 @@ function presentGitHistory(commits: GitCommit[], filePath: string, range?: ViewR
         filePath, 
         range,
         (c: GitCommit) => explainGitCommit(c),
-        // -1,-1 tells getCommitDiff to diff the whole file.
-        (h1: string, h2: string) => gitService.getCommitDiff(h1, h2, filePath, range?.startLine ?? -1, range?.endLine ?? -1),
+        (h1: string, h2: string) => gitService.getCommitDiff(h1, h2, filePath),
         aiService.isConfigured()
     );
 }
@@ -1153,15 +1150,15 @@ async function traceSymbolHistory(
     if (scope === 'anywhere') {
         // The block's history stops where its file begins, so whatever came
         // before is under another path and a file-scoped search cannot see it.
-        const elsewhere = await gitService.getHistoryBySymbolAnywhere(filePath, symbol, GIT_HISTORY_CONFIG);
+        const elsewhere = await gitService.getHistoryBySymbolAnywhere(filePath, symbol, getGitHistoryConfig());
         if (elsewhere.length > 0) return { commits: elsewhere, symbol, how: 'added or removed' };
         return undefined;
     }
 
-    const introduced = await gitService.getHistoryBySymbol(filePath, symbol, GIT_HISTORY_CONFIG);
+    const introduced = await gitService.getHistoryBySymbol(filePath, symbol, getGitHistoryConfig());
     if (introduced.length > 0) return { commits: introduced, symbol, how: 'added or removed' };
 
-    const mentioned = await gitService.getHistoryBySearch(filePath, escapeRegExp(symbol), GIT_HISTORY_CONFIG);
+    const mentioned = await gitService.getHistoryBySearch(filePath, escapeRegExp(symbol), getGitHistoryConfig());
     if (mentioned.length > 0) return { commits: mentioned, symbol, how: 'mention' };
 
     return undefined;
@@ -1417,8 +1414,7 @@ async function proceedWithCompare(selectedBranch: string, uri: vscode.Uri, works
             return;
         }
 
-        const ext = path.extname(uri.fsPath) || '.txt';
-        const branchTemp = await createTempFile(`branch_${selectedBranch.replace(/[\/\\]/g, '_')}_${path.basename(uri.fsPath)}${ext}`, historicalContent);
+        const branchTemp = await createTempFile(tempFileName(`branch_${selectedBranch}`, uri.fsPath), historicalContent);
         
         const title = `${path.basename(uri.fsPath)} (${selectedBranch}) ↔ Current`;
         await vscode.commands.executeCommand('vscode.diff', branchTemp, uri, title);
@@ -1468,12 +1464,7 @@ async function compareWithBranchVersion(source?: { snapshot?: Snapshot, commit?:
 
     if (!selectedBranch) return;
 
-    const config = vscode.workspace.getConfiguration('gitHistory.selection');
-    const commits = await gitService.getHistoryForFile(filePath, {
-        maxCommits: config.get('maxCommits', 100),
-        followRenames: config.get('followRenames', true),
-        dateFormat: config.get('dateFormat', 'yyyy-MM-dd HH:mm')
-    }, selectedBranch);
+    const commits = await gitService.getHistoryForFile(filePath, getGitHistoryConfig(), selectedBranch);
 
     if (commits.length === 0) {
         vscode.window.showInformationMessage(`No history found for this file on branch ${selectedBranch}.`);
@@ -1499,10 +1490,9 @@ async function compareWithBranchVersion(source?: { snapshot?: Snapshot, commit?:
     } else {
         // Compare current file with this specific commit
         const canonicalPath = await gitService.getCanonicalPath(filePath, pickedCommit.commit.hash);
-        const commitContent = await gitService.runGit(['show', `${pickedCommit.commit.hash}:${canonicalPath}`], workspaceFolder.uri.fsPath);
+        const commitContent = await gitService.getFileAtRevision(pickedCommit.commit.hash, canonicalPath, workspaceFolder.uri.fsPath);
         
-        const ext = path.extname(filePath) || '.txt';
-        const commitTemp = await createTempFile(`commit_${pickedCommit.commit.hash.substring(0,7)}_${path.basename(filePath)}${ext}`, commitContent.stdout);
+        const commitTemp = await createTempFile(tempFileName(`commit_${pickedCommit.commit.hash.substring(0,7)}`, filePath), commitContent);
         const title = `${path.basename(filePath)} (${pickedCommit.commit.hash.substring(0, 7)}) ↔ Current`;
         await vscode.commands.executeCommand('vscode.diff', commitTemp, vscode.Uri.file(filePath), title);
     }
@@ -1520,12 +1510,11 @@ async function compareTwoCommits(h1: string, h2: string, filePath: string) {
     try {
         const canonicalPath1 = await gitService.getCanonicalPath(filePath, h1);
         const canonicalPath2 = await gitService.getCanonicalPath(filePath, h2);
-        const { stdout: content1 } = await gitService.runGit(['show', `${h1}:${canonicalPath1}`], workspaceFolder.uri.fsPath);
-        const { stdout: content2 } = await gitService.runGit(['show', `${h2}:${canonicalPath2}`], workspaceFolder.uri.fsPath);
+        const content1 = await gitService.getFileAtRevision(h1, canonicalPath1, workspaceFolder.uri.fsPath);
+        const content2 = await gitService.getFileAtRevision(h2, canonicalPath2, workspaceFolder.uri.fsPath);
         
-        const ext = path.extname(filePath) || '.txt';
-        const leftTemp = await createTempFile(`git_${h1.substring(0,7)}${ext}`, content1);
-        const rightTemp = await createTempFile(`git_${h2.substring(0,7)}${ext}`, content2);
+        const leftTemp = await createTempFile(tempFileName(`git_${h1.substring(0,7)}`, filePath), content1);
+        const rightTemp = await createTempFile(tempFileName(`git_${h2.substring(0,7)}`, filePath), content2);
         
         const title = `${fileName} (${h1.substring(0, 7)}) ↔ ${fileName} (${h2.substring(0, 7)})`;
         await vscode.commands.executeCommand('vscode.diff', leftTemp, rightTemp, title);

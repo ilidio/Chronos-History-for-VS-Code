@@ -443,7 +443,7 @@ export class HistoryPanelProvider implements vscode.WebviewViewProvider {
                         else if (currentSort.column === 'eventType') { vA = a.item.eventType; vB = b.item.eventType; }
                         else { vA = a.item.label || a.item.filePath; vB = b.item.label || b.item.filePath; }
                     } else {
-                        if (currentSort.column === 'date' || currentSort.column === 'timestamp') { vA = a.item.date ? new Date(a.item.date).getTime() : 0; vB = b.item.date ? new Date(b.item.date).getTime() : 0; }
+                        if (currentSort.column === 'date' || currentSort.column === 'timestamp') { vA = a.item.timestamp || (a.item.date ? new Date(a.item.date).getTime() : 0); vB = b.item.timestamp || (b.item.date ? new Date(b.item.date).getTime() : 0); }
                         else if (currentSort.column === 'hash') { vA = a.item.hash || ""; vB = b.item.hash || ""; }
                         else if (currentSort.column === 'author') { vA = a.item.author || ""; vB = b.item.author || ""; }
                         else { vA = a.item.message || ""; vB = b.item.message || ""; }
