@@ -4,6 +4,7 @@ import * as os from 'os';
 import { v4 as uuidv4 } from 'uuid';
 import { Snapshot, HistoryIndex, ChronosConfig } from './types';
 import { isChronosTempPath, isUnder } from './tempFiles';
+import { withFileLock, writeFileAtomically } from './utils/fileSafety';
 
 /**
  * Why an entry is reported as removable.
@@ -49,7 +50,7 @@ export function isSafeBlobName(name: unknown): name is string {
 
 export class HistoryStorage {
     private globalStorageRoot: vscode.Uri;
-    private indices: Map<string, { index: HistoryIndex, root: vscode.Uri }> = new Map();
+    private indices: Map<string, { index: HistoryIndex, root: vscode.Uri, folder?: vscode.Uri }> = new Map();
     private initialized = false;
     private queue: Promise<unknown> = Promise.resolve();
 
@@ -120,6 +121,7 @@ export class HistoryStorage {
         // 2. Register in the global workspaces.json for the Diff App
         const registryUri = vscode.Uri.joinPath(this.globalStorageRoot, 'workspaces.json');
         try {
+            await withFileLock(registryUri, async () => {
             let registry = { workspaces: [] as any[] };
             try {
                 const data = await vscode.workspace.fs.readFile(registryUri);
@@ -133,7 +135,8 @@ export class HistoryStorage {
                 registry.workspaces.push(index.workspace);
             }
 
-            await vscode.workspace.fs.writeFile(registryUri, new TextEncoder().encode(JSON.stringify(registry, null, 2)));
+            await writeFileAtomically(registryUri, new TextEncoder().encode(JSON.stringify(registry, null, 2)));
+            });
         } catch (e) {
             this.log(`Registry update failed: ${e}`);
         }
@@ -208,6 +211,32 @@ export class HistoryStorage {
         };
     }
 
+    /** The open workspace folder whose history `indexUri` holds, if any. */
+    private async folderForIndex(indexUri: vscode.Uri): Promise<vscode.WorkspaceFolder | undefined> {
+        for (const folder of vscode.workspace.workspaceFolders || []) {
+            const { indexUri: own } = await this.getStorageForFile(folder.uri);
+            if (own.toString() === indexUri.toString()) return folder;
+        }
+        return undefined;
+    }
+
+    /** The folder a snapshot belongs to, among those open, once indices are loaded. */
+    getFolderForSnapshot(snapshotId: string): vscode.Uri | undefined {
+        for (const { index, folder } of this.indices.values()) {
+            if (folder && index.snapshots.some(s => s.id === snapshotId)) return folder;
+        }
+        return undefined;
+    }
+
+    /**
+     * Changes an index: under the lock other windows honour, on what is on disk
+     * now and not on what this window last read.
+     */
+    private async mutateIndex<T>(indexUri: vscode.Uri, task: (index: HistoryIndex) => Promise<T>): Promise<T> {
+        await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(indexUri, '..'));
+        return withFileLock(indexUri, async () => task(await this.loadIndex(indexUri, true)));
+    }
+
     private async loadIndex(indexUri: vscode.Uri, forceReload: boolean = false): Promise<HistoryIndex> {
         const key = indexUri.toString();
         if (!forceReload && this.indices.has(key)) return this.indices.get(key)!.index;
@@ -236,15 +265,12 @@ export class HistoryStorage {
             const index = this.parseIndex(raw);
             if (index) {
                 // Pro metadata maintenance
-                const workspaceFolder = vscode.workspace.workspaceFolders?.find(f => 
-                    indexUri.toString().includes(f.uri.toString()) || 
-                    (index.workspace && index.workspace.rootPath === f.uri.fsPath)
-                );
+                const workspaceFolder = await this.folderForIndex(indexUri);
                 if (workspaceFolder) {
                     await this.registerWorkspace(root, workspaceFolder, index);
                 }
 
-                this.indices.set(key, { index, root });
+                this.indices.set(key, { index, root, folder: workspaceFolder?.uri });
                 this.log(`Loaded index: ${key} (${index.snapshots.length} snapshots)`);
                 return index;
             }
@@ -258,14 +284,12 @@ export class HistoryStorage {
         const newIndex: HistoryIndex = { snapshots: [] };
         
         // Try to initialize workspace metadata for new index
-        const workspaceFolder = vscode.workspace.workspaceFolders?.find(f => 
-            indexUri.toString().includes(f.uri.toString())
-        );
+        const workspaceFolder = await this.folderForIndex(indexUri);
         if (workspaceFolder) {
             await this.registerWorkspace(root, workspaceFolder, newIndex);
         }
 
-        this.indices.set(key, { index: newIndex, root });
+        this.indices.set(key, { index: newIndex, root, folder: workspaceFolder?.uri });
         return newIndex;
     }
 
@@ -363,7 +387,7 @@ export class HistoryStorage {
         }
 
         const { root, indexUri } = await this.getStorageForFile(document.uri);
-        const index = await this.loadIndex(indexUri);
+        return this.mutateIndex(indexUri, async index => {
         const relativePath = vscode.workspace.asRelativePath(document.uri, false);
         const normalizedRelPath = this.normalizePath(relativePath);
 
@@ -413,36 +437,70 @@ export class HistoryStorage {
         this.log(`Saved snapshot ${id} for ${relativePath}`);
         
         return snapshot;
+        });
     }
 
     /**
      * Records `content` as the state of a file that is about to be overwritten.
      *
      * Unlike `saveSnapshot` it takes the bytes on disk, and it throws when they
-     * could not be kept: the caller must then leave the file alone.
+     * could not be kept: the caller must then leave the file alone. Returns the
+     * entry holding the content. With `pin`, that entry survives pruning until
+     * `releasePins`; `pinnedHere` says it was not pinned already.
      */
-    async preserveContent(fileUri: vscode.Uri, content: Uint8Array, label: string): Promise<void> {
+    async preserveContent(
+        fileUri: vscode.Uri,
+        content: Uint8Array,
+        label: string,
+        pin: boolean = false
+    ): Promise<{ id: string, pinnedHere: boolean }> {
         return this.exclusive(async () => {
             await this.init();
             const { root, indexUri } = await this.getStorageForFile(fileUri);
-            const index = await this.loadIndex(indexUri);
-            const relativePath = vscode.workspace.asRelativePath(fileUri, false);
+            return this.mutateIndex(indexUri, async index => {
+                const relativePath = vscode.workspace.asRelativePath(fileUri, false);
 
-            const last = this.lastContentSnapshot(index, this.normalizePath(relativePath));
-            if (last && isSafeBlobName(last.storagePath)) {
-                try {
-                    const stored = await vscode.workspace.fs.readFile(vscode.Uri.joinPath(root, last.storagePath));
-                    if (Buffer.from(stored).equals(Buffer.from(content))) return;
-                } catch (e) {
-                    // Missing content preserves nothing; write it again.
+                let entry = this.lastContentSnapshot(index, this.normalizePath(relativePath));
+                if (entry && isSafeBlobName(entry.storagePath)) {
+                    try {
+                        const stored = await vscode.workspace.fs.readFile(vscode.Uri.joinPath(root, entry.storagePath));
+                        if (!Buffer.from(stored).equals(Buffer.from(content))) entry = undefined;
+                    } catch (e) {
+                        // Missing content preserves nothing; write it again.
+                        entry = undefined;
+                    }
+                } else {
+                    entry = undefined;
                 }
-            }
 
-            const id = uuidv4();
-            await vscode.workspace.fs.createDirectory(root);
-            await vscode.workspace.fs.writeFile(vscode.Uri.joinPath(root, id), content);
-            index.snapshots.push({ id, timestamp: Date.now(), filePath: relativePath, eventType: 'manual', storagePath: id, label });
-            await this.saveIndex(index, indexUri);
+                const pinnedHere = pin && !entry?.pinned;
+                if (entry && !pinnedHere) return { id: entry.id, pinnedHere };
+
+                if (!entry) {
+                    const id = uuidv4();
+                    await vscode.workspace.fs.writeFile(vscode.Uri.joinPath(root, id), content);
+                    entry = { id, timestamp: Date.now(), filePath: relativePath, eventType: 'manual', storagePath: id, label };
+                    index.snapshots.push(entry);
+                }
+                if (pin) entry.pinned = true;
+                await this.saveIndex(index, indexUri);
+                return { id: entry.id, pinnedHere };
+            });
+        });
+    }
+
+    /** Lets entries held by `preserveContent` expire like any other. */
+    async releasePins(fileUri: vscode.Uri, ids: string[]): Promise<void> {
+        if (ids.length === 0) return;
+        return this.exclusive(async () => {
+            await this.init();
+            const { indexUri } = await this.getStorageForFile(fileUri);
+            await this.mutateIndex(indexUri, async index => {
+                for (const s of index.snapshots) {
+                    if (ids.includes(s.id)) delete s.pinned;
+                }
+                await this.saveIndex(index, indexUri);
+            });
         });
     }
 
@@ -459,7 +517,7 @@ export class HistoryStorage {
         return this.exclusive(async () => {
             await this.init();
             const indexUri = vscode.Uri.joinPath(root, 'index.json');
-            const index = await this.loadIndex(indexUri, true);
+            return this.mutateIndex(indexUri, async index => {
             const existing = new Set(index.snapshots.map(s => s.id));
             let added = 0;
             for (const snapshot of snapshots) {
@@ -470,6 +528,7 @@ export class HistoryStorage {
             }
             if (added > 0) await this.saveIndex(index, indexUri);
             return added;
+            });
         });
     }
 
@@ -492,6 +551,7 @@ export class HistoryStorage {
         
         const rawRelPath = vscode.workspace.asRelativePath(fileUri, false);
         const normalizedRelPath = this.normalizePath(rawRelPath);
+        const normalizedFullPath = this.normalizePath(fileUri.fsPath);
         this.log(`getHistoryForFile searching for: ${rawRelPath} (normalized: ${normalizedRelPath})`);
         
         let results: Snapshot[] = [];
@@ -501,9 +561,10 @@ export class HistoryStorage {
             if (!visible.has(key)) continue;
             const matches = index.snapshots.filter(s => {
                 const sPath = this.normalizePath(s.filePath);
-                const match = sPath === normalizedRelPath || 
-                             (sPath.endsWith('/' + normalizedRelPath)) || 
-                             (normalizedRelPath.endsWith('/' + sPath)) ||
+                // Whole paths only: `docs/README.md` ends in `README.md` and
+                // is not it. An entry may record the absolute path instead.
+                const match = sPath === normalizedRelPath ||
+                             (path.isAbsolute(s.filePath) && sPath === normalizedFullPath) ||
                              (s.eventType === 'label' && sPath === '');
                 if (match) this.log(`Match found in index ${key}: ${s.filePath} (id: ${s.id})`);
                 return match;
@@ -691,7 +752,9 @@ export class HistoryStorage {
         for (const report of reports) {
             const entry = this.indices.get(report.indexKey);
             if (!entry) continue;
-            const { index, root } = entry;
+            const { root } = entry;
+            const indexUri = vscode.Uri.parse(report.indexKey);
+            await this.mutateIndex(indexUri, async index => {
 
             const requested = new Set<string>();
             for (const file of report.files) {
@@ -725,7 +788,7 @@ export class HistoryStorage {
                 // The index goes first, as everywhere else: a failed write then
                 // leaves unreferenced blobs, not entries pointing at content
                 // that is gone.
-                await this.saveIndex(index, vscode.Uri.parse(report.indexKey));
+                await this.saveIndex(index, indexUri);
                 for (const blob of blobsToDelete) {
                     try {
                         await vscode.workspace.fs.delete(blob);
@@ -734,6 +797,7 @@ export class HistoryStorage {
                     }
                 }
             }
+            });
         }
 
         this.log(`Removed ${removed} orphaned index entries (kept ${keptWithContent} whose content was present).`);
@@ -816,6 +880,7 @@ export class HistoryStorage {
                 continue;
             }
             if (type !== vscode.FileType.File) continue;
+            if (name.endsWith('.lock') || name.endsWith('.tmp')) continue;
 
             if (await this.exists(dst)) {
                 // Never overwrite history that is already at the destination.
@@ -955,10 +1020,7 @@ export class HistoryStorage {
                 index.workspace.lastActivity = Date.now();
 
                 // Re-register to update the global workspaces.json
-                const workspaceFolder = vscode.workspace.workspaceFolders?.find(f =>
-                    indexUri.toString().includes(f.uri.toString()) ||
-                    (index.workspace && index.workspace.rootPath === f.uri.fsPath)
-                );
+                const workspaceFolder = await this.folderForIndex(indexUri);
                 if (workspaceFolder) {
                     const root = vscode.Uri.joinPath(indexUri, '..');
                     await this.registerWorkspace(root, workspaceFolder, index);
@@ -966,7 +1028,7 @@ export class HistoryStorage {
             }
 
             const data = new TextEncoder().encode(JSON.stringify(index, null, 2));
-            await vscode.workspace.fs.writeFile(indexUri, data);
+            await writeFileAtomically(indexUri, data);
         } catch (e) {
             const reason = e instanceof Error ? e.message : String(e);
             this.log(`Index save failed: ${indexUri.toString()} — ${reason}`);
@@ -997,17 +1059,17 @@ export class HistoryStorage {
         }
         
         const { indexUri } = await this.getStorageForFile(targetUri);
-        const index = await this.loadIndex(indexUri);
-
-        index.snapshots.push({
-            id: uuidv4(),
-            timestamp: Date.now(),
-            filePath: fileUri ? vscode.workspace.asRelativePath(fileUri, false) : '',
-            eventType: 'label',
-            label: name,
-            description
+        await this.mutateIndex(indexUri, async index => {
+            index.snapshots.push({
+                id: uuidv4(),
+                timestamp: Date.now(),
+                filePath: fileUri ? vscode.workspace.asRelativePath(fileUri, false) : '',
+                eventType: 'label',
+                label: name,
+                description
+            });
+            await this.saveIndex(index, indexUri);
         });
-        await this.saveIndex(index, indexUri);
     }
 
     async togglePin(snapshotId: string): Promise<boolean> {
@@ -1019,13 +1081,15 @@ export class HistoryStorage {
         await this.reloadIndices(false);
 
         for (const [key, { index }] of this.indices) {
-            const snapshot = index.snapshots.find(s => s.id === snapshotId);
-            if (snapshot) {
+            if (!index.snapshots.some(s => s.id === snapshotId)) continue;
+            const indexUri = vscode.Uri.parse(key);
+            return this.mutateIndex(indexUri, async fresh => {
+                const snapshot = fresh.snapshots.find(s => s.id === snapshotId);
+                if (!snapshot) return false;
                 snapshot.pinned = !snapshot.pinned;
-                const indexUri = vscode.Uri.parse(key);
-                await this.saveIndex(index, indexUri);
+                await this.saveIndex(fresh, indexUri);
                 return snapshot.pinned;
-            }
+            });
         }
         return false;
     }
@@ -1044,7 +1108,7 @@ export class HistoryStorage {
         const maxSizeBytes = maxSizeMB * 1024 * 1024;
         const ownKeys = await this.getOwnIndexKeys();
 
-        for (const [key, { index, root }] of this.indices) {
+        for (const [key, { root }] of [...this.indices]) {
             // Retention is per-project. The global store keeps every registered
             // project's index loaded, so pruning anything but our own indices
             // would delete another project's history using this project's limits.
@@ -1052,6 +1116,8 @@ export class HistoryStorage {
                 continue;
             }
 
+            const indexUri = vscode.Uri.parse(key);
+            await this.mutateIndex(indexUri, async index => {
             const toKeep: Snapshot[] = [];
             const toDelete: Snapshot[] = [];
 
@@ -1119,7 +1185,6 @@ export class HistoryStorage {
                 // cost space and nothing else.
                 const previous = index.snapshots;
                 index.snapshots = kept;
-                const indexUri = vscode.Uri.parse(key);
                 try {
                     await this.saveIndex(index, indexUri);
                 } catch (e) {
@@ -1127,7 +1192,7 @@ export class HistoryStorage {
                     // are still history. Put them back and delete nothing.
                     index.snapshots = previous;
                     this.log(`Prune aborted for ${key}: the index could not be written, so no content was deleted.`);
-                    continue;
+                    return;
                 }
 
                 for (const s of toDelete) {
@@ -1139,6 +1204,7 @@ export class HistoryStorage {
                     }
                 }
             }
+            });
         }
     }
 

@@ -27,26 +27,21 @@ export class BackupService {
     public async exportSnapshot(snapshot: Snapshot, destinationPath: string): Promise<void> {
         if (!vscode.workspace.workspaceFolders) throw new Error('No workspace open');
         
-        const rootUri = await this.storage.getWorkspaceStorageRoot();
-        const rootPath = rootUri.fsPath;
-        const zip = new AdmZip();
-
-        // 1. Create a mini index
-        const indexData: HistoryIndex = { snapshots: [snapshot] };
-        zip.addFile('index.json', Buffer.from(JSON.stringify(indexData, null, 2)));
-
-        // 2. Add the content file
-        if (snapshot.storagePath) {
-            const blobPath = path.join(rootPath, snapshot.storagePath);
-            if (fs.existsSync(blobPath)) {
-                zip.addLocalFile(blobPath);
-            } else {
-                // Try to find it via storage API if path logic differs (e.g. separate .history folders)
-                // But getWorkspaceStorageRoot tries to unify this.
-                // Let's verify if we need to be more robust.
-                // snapshot.storagePath is usually just the UUID.
-            }
+        // A share without content is no share: fail rather than write one.
+        if (!snapshot.storagePath) throw new Error('This entry holds no content to share.');
+        const blobUri = await this.storage.getSnapshotUri(snapshot, vscode.workspace.workspaceFolders[0].uri);
+        let content: Uint8Array;
+        try {
+            content = await vscode.workspace.fs.readFile(blobUri);
+        } catch (e) {
+            throw new Error('The content of this snapshot is no longer in storage.');
         }
+
+        const zip = new AdmZip();
+        const { contentMissing, ...entry } = snapshot;
+        const indexData: HistoryIndex = { snapshots: [entry] };
+        zip.addFile('index.json', Buffer.from(JSON.stringify(indexData, null, 2)));
+        zip.addFile(snapshot.storagePath, Buffer.from(content));
 
         zip.writeZip(destinationPath);
     }

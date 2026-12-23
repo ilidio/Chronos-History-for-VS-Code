@@ -51,17 +51,17 @@ async function runPathMatchingTests() {
             console.error('❌ Failed. Normalized was likely:', h2.length > 0 ? h2[0].filePath : 'none');
         }
 
-        // Test 3: Suffix
-        console.log('[Test 3] Loose Matching (Suffix)');
-        mockVscode.workspace.asRelativePath = () => 'project/package.json';
-        const h3 = await storage.getHistoryForFile(mockVscode.Uri.file('/workspace/package.json'));
-        if (h3.length === 1 && h3[0].id === '2') console.log('✅ Passed'); else console.error('❌ Failed');
+        // Test 3: a longer path that merely ends the same is another file
+        console.log('[Test 3] No suffix matching');
+        mockVscode.workspace.asRelativePath = () => 'docs/package.json';
+        const h3 = await storage.getHistoryForFile(mockVscode.Uri.file('/workspace/docs/package.json'));
+        if (h3.length === 0) console.log('✅ Passed'); else console.error('❌ Failed');
 
-        // Test 4: Prefix
-        console.log('[Test 4] Loose Matching (Prefix)');
-        mockVscode.workspace.asRelativePath = () => 'utils/helper.js';
-        const h4 = await storage.getHistoryForFile(mockVscode.Uri.file('/workspace/app/utils/helper.js'));
-        if (h4.length === 1 && h4[0].id === '3') console.log('✅ Passed'); else console.error('❌ Failed');
+        // Test 4: nor is a shorter one
+        console.log('[Test 4] No prefix matching');
+        mockVscode.workspace.asRelativePath = () => 'helper.js';
+        const h4 = await storage.getHistoryForFile(mockVscode.Uri.file('/workspace/helper.js'));
+        if (h4.length === 0) console.log('✅ Passed'); else console.error('❌ Failed');
 
         mockVscode.workspace.asRelativePath = originalAsRel;
 
