@@ -499,9 +499,7 @@
     "bundle-watch": "esbuild ./src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --watch"
   },
   "devDependencies": {
-    "@types/adm-zip": "^0.5.8",
     "@types/node": "^24.0.0",
-    "@types/uuid": "^9.0.8",
     "@types/vscode": "^1.95.0",
     "@vscode/test-electron": "^3.1.0",
     "@vscode/vsce": "^2.32.0",
@@ -511,12 +509,9 @@
   },
   "dependencies": {
     "@google/genai": "^1.46.0",
-    "adm-zip": "^0.5.16",
-    "date-fns": "^2.30.0",
-    "glob": "^10.5.0",
-    "minimatch": "^9.0.9",
-    "simple-git": "^3.33.0",
-    "uuid": "^9.0.1",
+    "adm-zip": "^0.6.1",
+    "minimatch": "^11.0.22",
+    "uuid": "^11.1.1",
     "vis-network": "^10.0.2"
   }
 }

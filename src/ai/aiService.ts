@@ -1,5 +1,8 @@
 import { GoogleGenAI } from "@google/genai";
 import * as vscode from 'vscode';
+import { compactDiff, redactSecrets } from './promptSafety';
+
+const NOTHING_TO_SEND = 'Nothing to send: there are no text changes outside files that hold credentials, which are never sent to the model.';
 
 export class AIService {
     private client: GoogleGenAI | null = null;
@@ -35,76 +38,93 @@ export class AIService {
         return !!this.client;
     }
 
-    private async generate(prompt: string): Promise<string> {
+    /** Why "Explain" cannot run, or undefined when it can. */
+    public explainUnavailableReason(): string | undefined {
+        if (!this.client) return 'AI is not configured. Add your Gemini API key in the chronos.ai.apiKey setting.';
+        if (!this.isEnabled('explainChanges')) return 'Explain is turned off. Enable the chronos.ai.explainChanges setting.';
+        return undefined;
+    }
+
+    /**
+     * `ok` separates the model's answer from a message about why there is none,
+     * so that a failure is never stored as if it were an answer.
+     */
+    private async request(prompt: string): Promise<{ ok: boolean, text: string }> {
         if (!this.client) {
             console.error("AIService: Client not initialized");
-            return "AI Client not initialized. Please configure your API key in Settings.";
+            return { ok: false, text: "AI Client not initialized. Please configure your API key in Settings." };
         }
         try {
             const response = await this.client.models.generateContent({
                 model: this.modelId,
-                contents: prompt,
+                contents: redactSecrets(prompt),
             });
             
             const text = response.text || "";
             if (!text) {
                 console.warn("AIService: Received empty response from Gemini");
             }
-            return text;
+            return { ok: !!text, text };
         } catch (e: any) {
             console.error("Gemini API Error:", e);
             
             // Handle common API key errors with user-friendly messages
             const errorMsg = e instanceof Error ? e.message : String(e);
             if (errorMsg.includes("API Key not found") || errorMsg.includes("API_KEY_INVALID")) {
-                return "Error: Invalid API key. Please check your Gemini API key in Settings.";
+                return { ok: false, text: "Error: Invalid API key. Please check your Gemini API key in Settings." };
             }
             
-            return `Error: ${errorMsg}`;
+            return { ok: false, text: `Error: ${errorMsg}` };
         }
     }
 
+    private async generate(prompt: string): Promise<string> {
+        return (await this.request(prompt)).text;
+    }
+
+    /** A few words for a snapshot label, or '' when there is no real answer. */
     async summarizeDiff(diff: string): Promise<string> {
-        if (!diff || diff.trim().length === 0) return "";
+        const changes = compactDiff(diff || '', 4000);
+        if (!changes) return "";
         
         const config = vscode.workspace.getConfiguration('chronos.ai');
         const language = config.get<string>('language', 'English');
         
-        const truncated = diff.substring(0, 4000);
-        const prompt = `Analyze this code diff and provide a concise summary (max 5 words) describing the change in ${language}. Strictly plain text, no markdown, no quotes.\n\n${truncated}`;
+        const prompt = `Analyze this code diff and provide a concise summary (max 5 words) describing the change in ${language}. Strictly plain text, no markdown, no quotes.\n\n${changes}`;
         
-        const result = await this.generate(prompt);
-        return result.trim();
+        const result = await this.request(prompt);
+        return result.ok ? result.text.trim() : "";
     }
 
     async explainDiff(diff: string): Promise<string> {
         if (!diff || diff.trim().length === 0) return "No changes to explain.";
+        const changes = compactDiff(diff, 6000);
+        if (!changes) return NOTHING_TO_SEND;
 
         const config = vscode.workspace.getConfiguration('chronos.ai');
         const language = config.get<string>('language', 'English');
         
-        const truncated = diff.substring(0, 6000);
         const prompt = `You are an expert software engineer. Explain the purpose and logic of the following code changes in ${language}. 
         Focus on the "Why" and "What", not just the syntax. 
         Keep it brief (max 3 sentences).
-        Code Diff:\n\n${truncated}`;
+        Code Diff:\n\n${changes}`;
 
         return await this.generate(prompt);
     }
 
     async experimentPostMortem(diff: string, kept: boolean): Promise<string> {
-        if (!diff || diff.trim().length === 0) return "";
+        const changes = compactDiff(diff || '', 6000);
+        if (!changes) return "";
 
         const config = vscode.workspace.getConfiguration('chronos.ai');
         const language = config.get<string>('language', 'English');
 
-        const truncated = diff.substring(0, 6000);
         const action = kept ? "committed/kept" : "discarded";
         const prompt = `The user just ${action} an experimental code session. 
         Analyze the diff below and generate a short "Post-Mortem" note in ${language}.
         If kept, suggest a good commit message.
         If discarded, summarize what was attempted.
-        Keep it concise.\n\n${truncated}`;
+        Keep it concise.\n\n${changes}`;
 
         return await this.generate(prompt);
     }
@@ -123,6 +143,8 @@ export class AIService {
     }
 
     async generateCommitMessage(diffs: string): Promise<string> {
+        const changes = compactDiff(diffs, 10000);
+        if (!changes) return NOTHING_TO_SEND;
         const config = vscode.workspace.getConfiguration('chronos.ai');
         const language = config.get<string>('language', 'English');
         const prompt = `You are an expert developer. Based on the following combined diffs of changes made since the last commit, generate a structured, professional Git commit message in ${language}.
@@ -130,7 +152,7 @@ export class AIService {
         Summarize the main changes clearly.
         
         Diffs:
-        ${diffs.substring(0, 10000)}
+        ${changes}
         
         Commit Message:`;
         

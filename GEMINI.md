@@ -6,7 +6,7 @@ This project is a VS Code extension that provides a comprehensive local and Git 
 
 - **Language:** TypeScript exclusively.
 - **Build System:** Use `esbuild` for bundling (see `npm run bundle`).
-- **Dependencies:** Always check `package.json` before adding new libraries. Prefer existing dependencies like `simple-git`, `date-fns`, and `adm-zip`.
+- **Dependencies:** Always check `package.json` before adding new libraries. Prefer existing dependencies like `adm-zip` and `minimatch`.
 - **VS Code API:** Strictly follow the VS Code Extension API guidelines. Avoid using internal or private APIs.
 - **AI Integration:** Use the `@google/genai` package. All AI-related logic must respect the user's `chronos.ai` settings (API key, model, language).
 - **Environment:** Development is primarily on macOS ARM (Apple Silicon). Node 14 operations (if any) should use `arch -x86_64` (Rosetta 2).

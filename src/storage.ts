@@ -1094,6 +1094,22 @@ export class HistoryStorage {
         return false;
     }
 
+    /** Labels a snapshot after the fact, so capture never waits for the label. */
+    async setLabel(snapshotId: string, label: string): Promise<void> {
+        return this.exclusive(async () => {
+            await this.init();
+            await this.reloadIndices(false);
+            for (const [key, { index }] of this.indices) {
+                const snapshot = index.snapshots.find(s => s.id === snapshotId);
+                if (snapshot) {
+                    snapshot.label = label;
+                    await this.saveIndex(index, vscode.Uri.parse(key));
+                    return;
+                }
+            }
+        });
+    }
+
     async prune(maxDays: number, maxSizeMB: number = 500): Promise<void> {
         if (maxDays <= 0 && maxSizeMB <= 0) return;
         return this.exclusive(() => this.applyRetention(maxDays, maxSizeMB));
