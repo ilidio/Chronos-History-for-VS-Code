@@ -1,4 +1,7 @@
 import * as vscode from 'vscode';
+import * as fs from 'fs';
+import * as path from 'path';
+import { getChronosTempDir } from './tempFiles';
 import { HistoryStorage } from './storage';
 import { GitService } from './git/gitService';
 import { Snapshot, RangeAnchoring } from './types';
@@ -98,6 +101,11 @@ export class HistoryFilter {
             if (history.length === 0) return { relevant: [], unreadable };
         }
 
+        // A label records a moment, not content. Left in the walk, both diffs
+        // that touch it are skipped and the change across it is never reported.
+        history = history.filter(s => !!s.storagePath);
+        if (history.length === 0) return { relevant: [], unreadable };
+
         // Sort new -> old
         const sorted = [...history].sort((a, b) => b.timestamp - a.timestamp);
         let signature = (anchor?.signatureLine ?? '').trim();
@@ -109,8 +117,8 @@ export class HistoryFilter {
         // Step 0: map the range from the file on disk onto the newest snapshot.
         try {
             const newestUri = await this.storage.getSnapshotUri(sorted[0], fileUri);
-            // Not cached: the file on disk keeps changing.
-            const hunks = parseHunks(await this.gitService.getHunks(newestUri.fsPath, fileUri.fsPath));
+            // Not cached: the file keeps changing.
+            const hunks = parseHunks(await this.hunksToEditor(newestUri, fileUri));
             const landed = await this.place(mapRangeBackwards(range, hunks), sorted[0], fileUri, signature, height(range));
             range = landed.range;
 
@@ -176,6 +184,26 @@ export class HistoryFilter {
 
         console.log(`[HistoryFilter] Found ${relevant.length} relevant snapshots${unreadable.length > 0 ? `, ${unreadable.length} unreadable` : ''}.`);
         return { relevant, unreadable };
+    }
+
+    /**
+     * The diff from a snapshot to what the editor shows, which is what the
+     * selection's line numbers refer to: unsaved edits are not on disk.
+     */
+    private async hunksToEditor(snapshotUri: vscode.Uri, fileUri: vscode.Uri): Promise<string> {
+        const open = (vscode.workspace.textDocuments || [])
+            .find(d => d.isDirty && d.uri.fsPath === fileUri.fsPath);
+        if (!open) return this.gitService.getHunks(snapshotUri.fsPath, fileUri.fsPath);
+
+        const dir = getChronosTempDir();
+        fs.mkdirSync(dir, { recursive: true });
+        const buffer = path.join(fs.mkdtempSync(path.join(dir, 'buffer-')), path.basename(fileUri.fsPath));
+        try {
+            fs.writeFileSync(buffer, open.getText());
+            return await this.gitService.getHunks(snapshotUri.fsPath, buffer);
+        } finally {
+            fs.rmSync(path.dirname(buffer), { recursive: true, force: true });
+        }
     }
 
     /**
@@ -286,6 +314,16 @@ export class HistoryFilter {
             return undefined;
         }
     }
+}
+
+/**
+ * The entry to diff `snapshotId` against: the next older one with content.
+ * `history` is newest first; labels and lost blobs are stepped over.
+ */
+export function previousContentSnapshot(history: Snapshot[], snapshotId: string): Snapshot | undefined {
+    const index = history.findIndex(s => s.id === snapshotId);
+    if (index === -1) return undefined;
+    return history.slice(index + 1).find(s => !!s.storagePath && !s.contentMissing);
 }
 
 /** Line index whose trimmed text equals the signature, closest to `from`. */

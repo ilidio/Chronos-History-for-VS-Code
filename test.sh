@@ -116,4 +116,11 @@ if [ $? -ne 0 ]; then
     exit 1
 fi
 
+echo "🧪 Running Capture/Storage Regression Tests..."
+node test/storage_capture_tests.js
+if [ $? -ne 0 ]; then
+    echo "❌ Capture/storage regression tests failed!"
+    exit 1
+fi
+
 echo "✅ All tests passed successfully!"

@@ -623,7 +623,7 @@ async function testTempFilesAreNotCaptured() {
     };
     await mockVscode.workspace.fireDocumentEvent('open', realDoc);
     const afterReal = (await s.readIndex()).snapshots;
-    check(afterReal.length === 1 && afterReal[0].filePath === 'cart.js',
+    check(afterReal.length === 1 && afterReal[0].filePath === 'src/cart.js',
         'A real workspace file is still captured.',
         `The guard blocked a real file too: ${JSON.stringify(afterReal)}`);
 

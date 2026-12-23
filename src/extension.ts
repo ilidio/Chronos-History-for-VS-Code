@@ -4,7 +4,7 @@ import * as os from 'os';
 import * as fs from 'fs';
 import { HistoryStorage } from './storage';
 import { HistoryManager } from './historyManager';
-import { HistoryFilter, RangeAnchor } from './historyFilter';
+import { HistoryFilter, previousContentSnapshot, RangeAnchor } from './historyFilter';
 import { HistoryViewProvider } from './views/historyWebview';
 import { HistoryPanelProvider } from './views/historyPanelProvider';
 import { GraphViewProvider } from './views/graphWebview';
@@ -153,7 +153,7 @@ export function activate(context: vscode.ExtensionContext) {
                 return await compareSnapshots(s1, s2);
             }),
             vscode.commands.registerCommand('_chronos.getDiffSnapshotWithBranch', async (snapshot: Snapshot, branch: string) => {
-                const fileUri = resolveSnapshotUri(snapshot.filePath);
+                const fileUri = resolveSnapshotUri(snapshot.filePath, snapshot.id);
                 const workspaceFolder = vscode.workspace.getWorkspaceFolder(fileUri);
                 if (!workspaceFolder) return '';
                 try {
@@ -195,7 +195,7 @@ export function activate(context: vscode.ExtensionContext) {
                 } catch (e) { return `Error: ${e}`; }
             }),
             vscode.commands.registerCommand('chronos.compareSnapshotWithBranch', async (snapshot: Snapshot, branchName: string) => {
-                const fileUri = resolveSnapshotUri(snapshot.filePath);
+                const fileUri = resolveSnapshotUri(snapshot.filePath, snapshot.id);
                 const workspaceFolder = vscode.workspace.getWorkspaceFolder(fileUri);
                 if (!workspaceFolder) return;
                 try {
@@ -395,12 +395,15 @@ async function createTempFile(name: string, content: string): Promise<vscode.Uri
     return vscode.Uri.file(filePath);
 }
 
-function resolveSnapshotUri(filePath: string): vscode.Uri {
+/** `snapshotId` says which folder of a multi-root workspace the path is in. */
+function resolveSnapshotUri(filePath: string, snapshotId?: string): vscode.Uri {
     if (path.isAbsolute(filePath)) {
         return vscode.Uri.file(filePath);
     }
     if (vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0) {
-        return vscode.Uri.joinPath(vscode.workspace.workspaceFolders[0].uri, filePath);
+        const folder = (snapshotId ? storage.getFolderForSnapshot(snapshotId) : undefined)
+            ?? vscode.workspace.workspaceFolders[0].uri;
+        return vscode.Uri.joinPath(folder, filePath);
     }
     return vscode.Uri.file(filePath);
 }
@@ -411,7 +414,7 @@ async function openDiff(snapshot: Snapshot, baseFilePath: string, currentSelecti
     if (baseFilePath && baseFilePath !== 'unknown' && baseFilePath !== '') {
         fileUri = vscode.Uri.file(baseFilePath);
     } else {
-        fileUri = resolveSnapshotUri(snapshot.filePath);
+        fileUri = resolveSnapshotUri(snapshot.filePath, snapshot.id);
     }
     if (!fileUri) return;
 
@@ -544,7 +547,8 @@ async function openDiffGitCurrent(commit: GitCommit, filePath: string, selection
 async function restoreDeletedFile(item: DeletedFileItem) {
     if (!vscode.workspace.workspaceFolders || !item?.filePath) return;
     try {
-        const restored = await manager.restoreDeletedFile(resolveSnapshotUri(item.filePath));
+        const uri = await manager.resolveDeleted(item.filePath) ?? resolveSnapshotUri(item.filePath);
+        const restored = await manager.restoreDeletedFile(uri);
         if (!restored) {
             vscode.window.showWarningMessage(`Chronos: no stored content for ${item.filePath}.`);
             return;
@@ -558,7 +562,8 @@ async function restoreDeletedFile(item: DeletedFileItem) {
 async function previewDeletedFile(item: DeletedFileItem) {
     if (!vscode.workspace.workspaceFolders || !item?.filePath) return;
     try {
-        const latest = await manager.getLatestContent(resolveSnapshotUri(item.filePath));
+        const uri = await manager.resolveDeleted(item.filePath) ?? resolveSnapshotUri(item.filePath);
+        const latest = await manager.getLatestContent(uri);
         if (!latest) {
             vscode.window.showWarningMessage(`Chronos: no stored content for ${item.filePath}.`);
             return;
@@ -576,19 +581,20 @@ async function getDiffForSnapshot(snapshot: Snapshot, contextFileUri: vscode.Uri
     await ensureStorage();
     let fileUri = contextFileUri;
     if (!fileUri && snapshot.filePath) {
-        fileUri = resolveSnapshotUri(snapshot.filePath);
+        fileUri = resolveSnapshotUri(snapshot.filePath, snapshot.id);
     }
     if (!fileUri) return 'Error: No file URI';
     const fileHistory = await storage.getHistoryForFile(fileUri);
-    const index = fileHistory.findIndex(s => s.id === snapshot.id);
-    if (index === -1) return 'Snapshot not found';
+    if (!fileHistory.some(s => s.id === snapshot.id)) return 'Snapshot not found';
+    if (!snapshot.storagePath) return 'This entry is a label and holds no content.';
     
     const currentSnapshotUri = await storage.getSnapshotUri(snapshot, fileUri);
     let prevPath: string;
-    if (index === fileHistory.length - 1) {
+    const previous = previousContentSnapshot(fileHistory, snapshot.id);
+    if (!previous) {
         prevPath = process.platform === 'win32' ? 'NUL' : '/dev/null';
     } else {
-        const prevUri = await storage.getSnapshotUri(fileHistory[index + 1], fileUri);
+        const prevUri = await storage.getSnapshotUri(previous, fileUri);
         prevPath = prevUri.fsPath;
     }
     
@@ -610,8 +616,8 @@ async function compareSnapshots(s1: Snapshot, s2: Snapshot): Promise<string> {
     const [snap1, snap2] = s1.timestamp < s2.timestamp ? [s1, s2] : [s2, s1];
     
     try {
-        const uri1 = resolveSnapshotUri(snap1.filePath);
-        const uri2 = resolveSnapshotUri(snap2.filePath);
+        const uri1 = resolveSnapshotUri(snap1.filePath, snap1.id);
+        const uri2 = resolveSnapshotUri(snap2.filePath, snap2.id);
         
         const path1 = (await storage.getSnapshotUri(snap1, uri1)).fsPath;
         const path2 = (await storage.getSnapshotUri(snap2, uri2)).fsPath;
@@ -639,8 +645,8 @@ async function compareTwoSnapshots(s1: Snapshot, s2: Snapshot) {
     const [snap1, snap2] = s1.timestamp < s2.timestamp ? [s1, s2] : [s2, s1];
     
     try {
-        const uri1 = resolveSnapshotUri(snap1.filePath);
-        const uri2 = resolveSnapshotUri(snap2.filePath);
+        const uri1 = resolveSnapshotUri(snap1.filePath, snap1.id);
+        const uri2 = resolveSnapshotUri(snap2.filePath, snap2.id);
         const snap1Uri = await snapshotContentUri(snap1, uri1);
         const snap2Uri = await snapshotContentUri(snap2, uri2);
         if (!snap1Uri || !snap2Uri) return;
@@ -890,7 +896,7 @@ async function saveDiffAsPatch(diffText: string) {
 async function compareToCurrent(snapshotId: string, filePath?: string) {
     await ensureStorage();
     let fileUri: vscode.Uri | undefined;
-    if (filePath) fileUri = resolveSnapshotUri(filePath);
+    if (filePath) fileUri = resolveSnapshotUri(filePath, snapshotId);
     if (!fileUri) fileUri = vscode.window.activeTextEditor?.document.uri;
     if (!fileUri) return;
     
@@ -918,7 +924,7 @@ async function compareWithActive(snapshot: Snapshot) {
     }
     const targetUri = activeEditor.document.uri;
 
-    const originalUri = resolveSnapshotUri(snapshot.filePath);
+    const originalUri = resolveSnapshotUri(snapshot.filePath, snapshot.id);
 
     try {
         const snapshotUri = await snapshotContentUri(snapshot, originalUri);
@@ -937,7 +943,7 @@ async function compareWithActive(snapshot: Snapshot) {
 async function restoreSnapshot(snapshotId: string, filePath?: string) {
     await ensureStorage();
     let fileUri: vscode.Uri | undefined;
-    if (filePath) fileUri = resolveSnapshotUri(filePath);
+    if (filePath) fileUri = resolveSnapshotUri(filePath, snapshotId);
     if (!fileUri) fileUri = vscode.window.activeTextEditor?.document.uri;
     if (!fileUri) return;
     const history = await storage.getHistoryForFile(fileUri);

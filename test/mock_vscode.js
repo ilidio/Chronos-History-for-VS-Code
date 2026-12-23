@@ -177,7 +177,8 @@ const mockVscode = {
         }),
         asRelativePath: (uriOrStr) => {
             const p = typeof uriOrStr === 'string' ? uriOrStr : uriOrStr.path;
-            return path.basename(p); 
+            // Like VS Code inside the workspace folder; a bare name elsewhere.
+            return p.startsWith('/workspace/') ? p.slice('/workspace/'.length) : path.basename(p);
         },
         workspaceFolders: [{ uri: MockUri.file('/workspace') }],
         getWorkspaceFolder: (uri) => {

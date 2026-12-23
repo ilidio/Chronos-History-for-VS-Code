@@ -2,10 +2,22 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import { minimatch } from 'minimatch';
 
+interface IgnoreRule {
+    /** Folder of the .gitignore, relative to the workspace folder; '' at the root. */
+    base: string;
+    pattern: string;
+    negated: boolean;
+    directoryOnly: boolean;
+    /** A slash at the start or in the middle ties the pattern to `base`. */
+    anchored: boolean;
+}
+
 export class GitIgnoreService {
-    private gitIgnorePatterns: string[] = [];
+    /** Rules per workspace folder path, shallowest .gitignore first. */
+    private rules = new Map<string, IgnoreRule[]>();
     private lastGitIgnoreReadTime: number = 0;
     private readonly GITIGNORE_REFRESH_INTERVAL = 5 * 60 * 1000; // 5 minutes
+    private loading: Promise<void> | undefined;
 
     constructor(private outputChannel?: vscode.OutputChannel) {}
 
@@ -16,105 +28,131 @@ export class GitIgnoreService {
     }
 
     /**
-     * Reads .gitignore files from the workspace and updates the patterns.
-     * Only re-reads if the last read was beyond the refresh interval or forced.
+     * Reads the .gitignore files of the workspace. Only re-reads if the last
+     * read was beyond the refresh interval or forced. Resolves once the rules
+     * can be asked about.
      */
-    public async refreshGitIgnorePatterns(force: boolean = false): Promise<void> {
-        if (!force && (Date.now() - this.lastGitIgnoreReadTime < this.GITIGNORE_REFRESH_INTERVAL)) {
-            return; // No need to refresh yet
+    public refreshGitIgnorePatterns(force: boolean = false): Promise<void> {
+        if (!force) {
+            if (this.loading) return this.loading;
+            if (Date.now() - this.lastGitIgnoreReadTime < this.GITIGNORE_REFRESH_INTERVAL) return Promise.resolve();
         }
 
-        this.gitIgnorePatterns = [];
-        if (!vscode.workspace.workspaceFolders || vscode.workspace.workspaceFolders.length === 0) {
-            this.log('No workspace folders found.');
-            return;
-        }
+        const load = this.load().finally(() => {
+            if (this.loading === load) this.loading = undefined;
+        });
+        this.loading = load;
+        return load;
+    }
 
-        for (const folder of vscode.workspace.workspaceFolders) {
-            const gitIgnorePath = vscode.Uri.joinPath(folder.uri, '.gitignore');
-            try {
-                const content = await vscode.workspace.fs.readFile(gitIgnorePath);
-                const text = new TextDecoder().decode(content);
-                // Corrected regex for splitting lines
-                const lines = text.split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith('#'));
-
-                // Convert gitignore patterns to minimatch patterns
-                // minimatch expects patterns relative to the base, and handles leading /
-                // For directory patterns ending with /, minimatch needs specific handling
-                const processedLines = lines.map(line => {
-                    if (line.startsWith('!')) {
-                        // Negation patterns. minimatch handles these with '!' prefix.
-                        return line;
-                    }
-                    if (line.endsWith('/')) {
-                        // If a pattern ends with '/', it only matches directories.
-                        // minimatch for directory matching needs `foo/**`
-                        // or just `foo` if matching `foo/` directly (which we'll handle with options)
-                        // For simplicity, for now, we'll just treat it as a file/directory pattern.
-                        // A more robust solution might involve checking if path is a directory.
-                        return line + '**'; // Match directory and its contents
-                    }
-                    return line;
-                });
-
-                this.gitIgnorePatterns.push(...processedLines);
-                this.log(`Loaded .gitignore from ${folder.uri.fsPath}`);
-
-            } catch (error) {
-                // .gitignore might not exist, which is fine
-                if (error instanceof vscode.FileSystemError && error.code === 'FileNotFound') {
-                    this.log(`No .gitignore found in ${folder.uri.fsPath}`);
-                } else {
-                    this.log(`Error reading .gitignore in ${folder.uri.fsPath}: ${error}`);
+    private async load(): Promise<void> {
+        // Built aside and swapped in, so a question asked meanwhile is answered
+        // from the previous rules and not from none.
+        const next = new Map<string, IgnoreRule[]>();
+        for (const folder of vscode.workspace.workspaceFolders || []) {
+            const rules: IgnoreRule[] = [];
+            for (const uri of await this.findGitIgnores(folder)) {
+                const base = toPosix(path.relative(folder.uri.fsPath, path.dirname(uri.fsPath)));
+                try {
+                    const text = new TextDecoder().decode(await vscode.workspace.fs.readFile(uri));
+                    rules.push(...parseGitIgnore(text, base === '.' ? '' : base));
+                } catch (e) {
+                    // .gitignore might not exist, which is fine
                 }
             }
+            next.set(folder.uri.fsPath, rules);
         }
+        this.rules = next;
         this.lastGitIgnoreReadTime = Date.now();
-        this.log(`Total .gitignore patterns loaded: ${this.gitIgnorePatterns.length}`);
+    }
+
+    private async findGitIgnores(folder: vscode.WorkspaceFolder): Promise<vscode.Uri[]> {
+        const root = vscode.Uri.joinPath(folder.uri, '.gitignore');
+        let nested: vscode.Uri[] = [];
+        if (typeof vscode.workspace.findFiles === 'function') {
+            nested = await vscode.workspace.findFiles(
+                new vscode.RelativePattern(folder, '**/.gitignore'), '**/{node_modules,.git}/**');
+        }
+        const depth = (u: vscode.Uri) => u.fsPath.split(/[\\/]/).length;
+        return [root, ...nested.filter(u => u.fsPath !== root.fsPath).sort((a, b) => depth(a) - depth(b))];
     }
 
     /**
-     * Checks if a given file path should be ignored based on the loaded .gitignore patterns.
+     * Checks if a given file path should be ignored based on the loaded rules.
      * @param filePath The absolute path of the file to check.
      * @returns True if the path should be ignored, false otherwise.
      */
     public isPathIgnored(filePath: string): boolean {
-        if (this.gitIgnorePatterns.length === 0) {
-            return false;
-        }
-
-        // We need the path relative to each workspace folder to match .gitignore patterns correctly.
-        for (const folder of vscode.workspace.workspaceFolders || []) {
-            if (filePath.startsWith(folder.uri.fsPath)) {
-                const relativePath = path.relative(folder.uri.fsPath, filePath);
-                let ignored = false;
-                for (const pattern of this.gitIgnorePatterns) {
-                    const isNegation = pattern.startsWith('!');
-                    const cleanPattern = isNegation ? pattern.substring(1) : pattern;
-
-                    if (minimatch(relativePath, cleanPattern, { dot: true, matchBase: true })) {
-                        if (isNegation) {
-                            ignored = false; // Negation pattern un-ignores it
-                        } else {
-                            ignored = true; // Regular pattern ignores it
-                        }
-                    }
-                }
-                if (ignored) {
-                    this.log(`Path ${filePath} (relative: ${relativePath}) ignored by .gitignore in ${folder.uri.fsPath}`);
-                    return true;
-                }
+        for (const [folder, rules] of this.rules) {
+            const relative = toPosix(path.relative(folder, filePath));
+            if (!relative || relative.startsWith('../') || path.isAbsolute(relative)) continue;
+            if (isIgnored(relative, rules)) {
+                this.log(`Path ${filePath} ignored by .gitignore in ${folder}`);
+                return true;
             }
         }
         return false;
     }
-    
+
     /**
      * Clears all loaded gitignore patterns.
      */
     public clearPatterns(): void {
-        this.gitIgnorePatterns = [];
+        this.rules.clear();
         this.lastGitIgnoreReadTime = 0;
         this.log('Gitignore patterns cleared.');
     }
+}
+
+function toPosix(p: string): string {
+    return p.split(path.sep).join('/');
+}
+
+function parseGitIgnore(text: string, base: string): IgnoreRule[] {
+    const rules: IgnoreRule[] = [];
+    for (let line of text.split(/\r?\n/)) {
+        line = line.trim();
+        if (!line || line.startsWith('#')) continue;
+        const negated = line.startsWith('!');
+        if (negated) line = line.slice(1);
+        const directoryOnly = line.endsWith('/');
+        line = line.replace(/\/+$/, '');
+        const anchored = line.includes('/');
+        line = line.replace(/^\//, '');
+        if (line) rules.push({ base, pattern: line, negated, directoryOnly, anchored });
+    }
+    return rules;
+}
+
+/** The last rule that names this very path, if any does. */
+function lastMatch(relative: string, isDirectory: boolean, rules: IgnoreRule[]): IgnoreRule | undefined {
+    for (let i = rules.length - 1; i >= 0; i--) {
+        const rule = rules[i];
+        if (rule.directoryOnly && !isDirectory) continue;
+        if (rule.base && !relative.startsWith(rule.base + '/')) continue;
+        const local = rule.base ? relative.slice(rule.base.length + 1) : relative;
+        const subject = rule.anchored ? local : local.slice(local.lastIndexOf('/') + 1);
+        if (minimatch(subject, rule.pattern, { dot: true, nobrace: true, nocomment: true, nonegate: true })) {
+            return rule;
+        }
+    }
+    return undefined;
+}
+
+function isIgnored(relative: string, rules: IgnoreRule[]): boolean {
+    const parts = relative.split('/');
+    let insideIgnored = false;
+    for (let i = 1; i < parts.length; i++) {
+        const rule = lastMatch(parts.slice(0, i).join('/'), true, rules);
+        if (rule && !rule.negated) {
+            insideIgnored = true;
+            break;
+        }
+    }
+
+    const own = lastMatch(relative, false, rules);
+    if (!insideIgnored) return !!own && !own.negated;
+    // Under an ignored folder, only a negation that spells out the path brings
+    // a file back; `!*.js` must not record all of node_modules.
+    return !(own && own.negated && own.anchored);
 }
