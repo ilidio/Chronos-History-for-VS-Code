@@ -12,6 +12,9 @@ export interface Snapshot {
     /** How relevantRange was obtained: by diff arithmetic, by re-finding the
      *  block's content, or because the block first appears in this snapshot. */
     rangeAnchoring?: RangeAnchoring;
+    /** The block's first line was found by content on the way here, so how many
+     *  lines it had is a guess: good enough to show, not to write back. */
+    rangeApproximate?: boolean;
     linesAdded?: number;
     linesDeleted?: number;
     pinned?: boolean;

@@ -5,7 +5,7 @@
     const $ = id => document.getElementById(id);
 
     const state = {
-        mode: 'local', items: [], results: null, filePath: '', settings: {},
+        mode: 'local', items: [], results: null, filePath: '', block: false, settings: {},
         explainUnavailable: null, semanticUnavailable: null,
         selected: null, source: null, sort: { column: 'time', direction: 'desc' },
         layout: 'side-by-side', sync: true, diff: null, timer: null
@@ -163,6 +163,7 @@
             const command = button.dataset.command;
             let visible = true, enabled = stored, title = '';
             if (['restore', 'compareWithActive', 'label', 'pin', 'share'].includes(command)) visible = !git;
+            if (command === 'restore') button.textContent = state.block && item.relevantRange ? 'Restore Selection' : 'Restore';
             if (command === 'compareWithCurrent') visible = git;
             if (command === 'label') enabled = !!(state.filePath || item.filePath);
             if (command === 'pin') { enabled = true; button.textContent = item.pinned ? 'Unpin' : 'Pin'; }
@@ -440,6 +441,7 @@
             state.mode = message.mode;
             state.items = message.items || [];
             state.filePath = message.filePath;
+            state.block = !!message.block;
             state.settings = message.settings;
             state.explainUnavailable = message.explainUnavailable;
             state.semanticUnavailable = message.semanticUnavailable;

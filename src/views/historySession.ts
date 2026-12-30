@@ -1,4 +1,5 @@
 import { Snapshot, GitCommit } from '../types';
+import { TrackedBlock } from '../trackedBlock';
 import { withAnchoringLabels } from '../utils/rangeLabel';
 
 export type HistoryMode = 'local' | 'git';
@@ -18,15 +19,17 @@ export interface HistorySession {
     /** Absolute path of the file, or '' for a project-wide list. */
     filePath: string;
     selection?: ViewSelection;
+    /** The selected lines as they are now; set when the list is about a block. */
+    block?: TrackedBlock;
 }
 
-export function localSession(entries: any[], filePath: string, selection?: any): HistorySession {
+export function localSession(entries: any[], filePath: string, selection?: any, block?: TrackedBlock): HistorySession {
     const items: Snapshot[] = [];
     for (const entry of withAnchoringLabels(entries)) {
         if (entry?.type === 'cluster') items.push(...entry.items);
         else items.push(entry);
     }
-    return { mode: 'local', items, filePath, selection: toViewSelection(selection) };
+    return { mode: 'local', items, filePath, selection: toViewSelection(selection), block };
 }
 
 export function gitSession(commits: GitCommit[], filePath: string, selection?: any): HistorySession {

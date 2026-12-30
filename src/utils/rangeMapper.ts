@@ -128,12 +128,23 @@ export function mapRangeBackwards(range: LineRange, hunks: DiffHunk[]): LineRang
         if (hunkEnd <= range.endLine) {
             endLine -= shift;
         } else if (hunkStart <= range.endLine) {
-            endLine = oldSideStart(hunk) + Math.max(0, hunk.oldLines - 1);
+            endLine = oldSideStart(hunk) + hunk.oldLines - 1;
         }
     }
 
     const start = Math.max(0, startLine);
     return { startLine: start, endLine: Math.max(start, endLine) };
+}
+
+/**
+ * True when every line of the range was added by the diff: the old version has
+ * nothing to map it to, and the nearest lines there belong to something else.
+ */
+export function isRangeNew(range: LineRange, hunks: DiffHunk[]): boolean {
+    return hunks.some(hunk => {
+        const start = newSideStart(hunk);
+        return hunk.oldLines === 0 && start <= range.startLine && range.endLine < start + hunk.newLines;
+    });
 }
 
 /** True when the diff added or removed anything inside the range. */

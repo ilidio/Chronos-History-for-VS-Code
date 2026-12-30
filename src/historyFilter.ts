@@ -9,6 +9,7 @@ import {
     DiffHunk,
     LineRange,
     clampRange,
+    isRangeNew,
     isRangeRelevant,
     mapRangeBackwards,
     parseHunks
@@ -31,6 +32,8 @@ export interface RangeHistoryResult {
      * reported as one.
      */
     unreadable: Snapshot[];
+    /** The lines were written after the newest snapshot, so none contains them. */
+    newerThanHistory?: boolean;
 }
 
 /** Internal result of placing a range inside one snapshot. */
@@ -111,6 +114,7 @@ export class HistoryFilter {
         let signature = (anchor?.signatureLine ?? '').trim();
         let range = toLineRange(selection);
         let anchoring: RangeAnchoring = 'position';
+        let approximate = false;
 
         console.log(`[HistoryFilter] Filtering ${history.length} snapshots for ${fileUri.fsPath} range ${range.startLine}-${range.endLine}${signature ? ` anchored on "${signature}"` : ''}`);
 
@@ -119,7 +123,9 @@ export class HistoryFilter {
             const newestUri = await this.storage.getSnapshotUri(sorted[0], fileUri);
             // Not cached: the file keeps changing.
             const hunks = parseHunks(await this.hunksToEditor(newestUri, fileUri));
-            const landed = await this.place(mapRangeBackwards(range, hunks), sorted[0], fileUri, signature, height(range));
+            const isNew = isRangeNew(range, hunks);
+            const landed = await this.place(mapRangeBackwards(range, hunks), sorted[0], fileUri, signature, height(range), isNew);
+            if (isNew && landed.anchoring === 'lost') return { relevant: [], unreadable, newerThanHistory: true };
             range = landed.range;
 
             if (landed.anchoring === 'lost') {
@@ -130,6 +136,7 @@ export class HistoryFilter {
                 signature = '';
             } else {
                 anchoring = landed.anchoring;
+                approximate = anchoring === 'content';
             }
             console.log(`[HistoryFilter] Initial map (Current -> Newest): ${range.startLine}-${range.endLine} (${anchoring})`);
         } catch (e) {
@@ -154,21 +161,22 @@ export class HistoryFilter {
 
             const touched = isRangeRelevant(range, hunks);
             if (touched) {
-                relevant.push(withRange(newSnapshot, range, anchoring));
+                relevant.push(withRange(newSnapshot, range, anchoring, approximate));
                 console.log(`[HistoryFilter] Relevant: ${newSnapshot.id} (${newSnapshot.label || newSnapshot.eventType}) range ${range.startLine}-${range.endLine} (${anchoring})`);
             }
 
-            const landed = await this.place(mapRangeBackwards(range, hunks), oldSnapshot, fileUri, signature, height(range));
+            const landed = await this.place(mapRangeBackwards(range, hunks), oldSnapshot, fileUri, signature, height(range), isRangeNew(range, hunks));
             if (landed.anchoring === 'lost') {
                 // The block does not exist this far back: newSnapshot is where it
                 // first appears, and there is nothing older to follow.
                 console.log(`[HistoryFilter] Block originates in ${newSnapshot.id}; stopping the walk.`);
-                markOrigin(relevant, newSnapshot, range, touched);
+                markOrigin(relevant, newSnapshot, range, touched, approximate);
                 return { relevant, unreadable };
             }
 
             range = landed.range;
             anchoring = landed.anchoring;
+            approximate = approximate || anchoring === 'content';
         }
 
         // The oldest snapshot has no older neighbour to diff against, so it can
@@ -178,7 +186,7 @@ export class HistoryFilter {
         // showing one stray entry.
         const oldest = sorted[sorted.length - 1];
         if (relevant.length > 0 || sorted.length === 1) {
-            relevant.push(withRange(oldest, range, 'origin'));
+            relevant.push(withRange(oldest, range, 'origin', approximate));
             console.log(`[HistoryFilter] Oldest snapshot included: ${oldest.id} (range ${range.startLine}-${range.endLine})`);
         }
 
@@ -273,7 +281,8 @@ export class HistoryFilter {
         snapshot: Snapshot,
         fileUri: vscode.Uri,
         signature: string,
-        trackedHeight: number
+        trackedHeight: number,
+        isNew: boolean
     ): Promise<Landing> {
         const lines = await this.readSnapshotLines(snapshot, fileUri);
         if (!lines) {
@@ -285,9 +294,9 @@ export class HistoryFilter {
         const clamped = clampRange(candidate, lines.length);
 
         if (!signature) {
-            // Without an anchor, a range that maps past the end of the file is
-            // the end of the trail.
-            if (candidate.startLine >= lines.length) return { range: clamped, anchoring: 'lost' };
+            // Without an anchor, lines this version does not have yet, or a range
+            // that maps past the end of the file, are the end of the trail.
+            if (isNew || candidate.startLine >= lines.length) return { range: clamped, anchoring: 'lost' };
             return { range: clamped, anchoring: 'position' };
         }
 
@@ -357,19 +366,20 @@ function toLineRange(selection: vscode.Range): LineRange {
     return { startLine: selection.start.line, endLine: Math.max(selection.start.line, endLine) };
 }
 
-function withRange(snapshot: Snapshot, range: LineRange, anchoring: RangeAnchoring): Snapshot {
+function withRange(snapshot: Snapshot, range: LineRange, anchoring: RangeAnchoring, approximate: boolean): Snapshot {
     return {
         ...snapshot,
         relevantRange: { start: range.startLine, end: range.endLine },
-        rangeAnchoring: anchoring
+        rangeAnchoring: anchoring,
+        ...(approximate ? { rangeApproximate: true } : {})
     };
 }
 
 /** Marks the snapshot where the tracked block first appears. */
-function markOrigin(relevant: Snapshot[], snapshot: Snapshot, range: LineRange, alreadyPushed: boolean) {
+function markOrigin(relevant: Snapshot[], snapshot: Snapshot, range: LineRange, alreadyPushed: boolean, approximate: boolean) {
     if (alreadyPushed && relevant.length > 0) {
         relevant[relevant.length - 1] = { ...relevant[relevant.length - 1], rangeAnchoring: 'origin' };
         return;
     }
-    relevant.push(withRange(snapshot, range, 'origin'));
+    relevant.push(withRange(snapshot, range, 'origin', approximate));
 }
