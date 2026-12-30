@@ -39,6 +39,9 @@ body.pos-right.has-selection #preview { flex: 1; min-width: 0; }
 #btnCloseExplanation { float: right; }
 #diff { flex: 1 0 0px; display: flex; flex-direction: column; }
 #diffTag { font-size: 0.7em; font-weight: 600; letter-spacing: 0.04em; padding: 2px 6px; border-radius: 4px; background: var(--vscode-badge-background); color: var(--vscode-badge-foreground); }
+/* The close button keeps the top right corner, however the rest wraps. */
+#diffHeader { position: relative; padding-right: 40px; }
+#btnCloseDiff { position: absolute; top: 5px; right: 12px; }
 #diffTitle { font-size: 0.85em; font-weight: bold; }
 #diffPath { flex: 1 1 24px; min-width: 0; font-family: var(--vscode-editor-font-family); font-size: 0.8em; opacity: 0.7; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #diffContent { flex: 1 0 0px; overflow: auto; min-height: 90px; font-family: var(--vscode-editor-font-family); font-size: 0.9em; line-height: 1.4; }
