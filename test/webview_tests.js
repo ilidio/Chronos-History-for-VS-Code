@@ -244,6 +244,21 @@ async function testLocalButtons(kind, jetBrains) {
     check(page.errors.length === 0, 'no script errors ' + page.errors.map(String).join());
 }
 
+// The page scrolls when the panel is short, so showing a diff must move only the
+// diff: scrollIntoView would drag the toolbar out of sight.
+async function testDiffScrollStaysInside() {
+    console.log('\n[diff scroll]');
+    const { page, resolve } = panelView(recordingActions().actions);
+    resolve();
+    await tick();
+    let pageScrolls = 0;
+    page.window.Element.prototype.scrollIntoView = () => { pageScrolls++; };
+    const data = { command: 'diff', diff: 'diff --git a/a b/a\n@@ -1 +1 @@\n-a\n+b\n', title: 't', tag: 'SNAPSHOT', path: 'a' };
+    page.window.dispatchEvent(new page.window.MessageEvent('message', { data }));
+    check(!!page.$('.diff-target'), 'the first change is marked');
+    check(pageScrolls === 0, 'showing a diff does not scroll the page');
+}
+
 async function testGit(kind) {
     console.log(`\n[${kind}] Git history`);
     Object.keys(settings).forEach(k => delete settings[k]);
@@ -343,6 +358,7 @@ async function testGraph() {
             await testGit(kind);
         }
         await testSettings();
+        await testDiffScrollStaysInside();
         await testGraph();
     } catch (e) {
         failures++;

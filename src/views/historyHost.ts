@@ -166,9 +166,9 @@ const HISTORY_BODY = `
   <button id="btnClear" hidden>Clear</button>
   <span class="spacer"></span>
   <span id="replay" title="Session Replay">
-    <button id="btnPrev" title="Older step back">◀</button>
+    <button id="btnPrev" title="Older step back">‹</button>
     <button id="btnPlay" title="Play / pause">▶</button>
-    <button id="btnNext" title="Step forward">⏭</button>
+    <button id="btnNext" title="Step forward">›</button>
     <span id="replayPos"></span>
   </span>
 </div>
