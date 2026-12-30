@@ -1,5 +1,6 @@
 const Module = require('module');
 const originalRequire = Module.prototype.require;
+const path = require('path');
 const { mockVscode, fsStore, commandsMap, setFileContent } = require('./mock_vscode');
 
 // Mock vscode module
@@ -9,6 +10,13 @@ Module.prototype.require = function(request) {
     }
     return originalRequire.apply(this, arguments);
 };
+
+// A failed check is counted, so that it reaches the exit code.
+let failures = 0;
+function fail(...what) {
+    failures++;
+    console.error(...what);
+}
 
 async function runNewFeaturesTests() {
     console.log('\n--- Starting Chronos New Features Tests ---');
@@ -79,29 +87,30 @@ async function runNewFeaturesTests() {
         
         // File in chronos.exclude
         mockChronosConfig.exclude = ['**/temp.txt'];
+        managerWithGitIgnore.config = managerWithGitIgnore.loadConfig(); // Simulate config change
         if (managerWithGitIgnore.isExcluded('/project/temp.txt') === true) {
             console.log('✅ isExcluded returns true for chronos.exclude with respectGitIgnore=false.');
         } else {
-            console.error('❌ isExcluded failed for chronos.exclude with respectGitIgnore=false.');
+            fail('❌ isExcluded failed for chronos.exclude with respectGitIgnore=false.');
         }
 
         // File in .gitignore but not chronos.exclude
         if (managerWithGitIgnore.isExcluded('/project/secret.txt') === false) {
             console.log('✅ isExcluded returns false for .gitignore only with respectGitIgnore=false.');
         } else {
-            console.error('❌ isExcluded failed for .gitignore only with respectGitIgnore=false.');
+            fail('❌ isExcluded failed for .gitignore only with respectGitIgnore=false.');
         }
         if (managerWithGitIgnore.isExcluded('/project/test.log') === false) {
             console.log('✅ isExcluded returns false for .gitignore only with respectGitIgnore=false (glob).');
         } else {
-            console.error('❌ isExcluded failed for .gitignore only with respectGitIgnore=false (glob).');
+            fail('❌ isExcluded failed for .gitignore only with respectGitIgnore=false (glob).');
         }
 
         // File in neither
         if (managerWithGitIgnore.isExcluded('/project/normal.js') === false) {
             console.log('✅ isExcluded returns false for neither with respectGitIgnore=false.');
         } else {
-            console.error('❌ isExcluded failed for neither with respectGitIgnore=false.');
+            fail('❌ isExcluded failed for neither with respectGitIgnore=false.');
         }
 
         // Test 4.2: respectGitIgnore = true
@@ -116,19 +125,19 @@ async function runNewFeaturesTests() {
         if (managerWithGitIgnore.isExcluded('/project/temp.txt') === true) {
             console.log('✅ isExcluded returns true for chronos.exclude with respectGitIgnore=true.');
         } else {
-            console.error('❌ isExcluded failed for chronos.exclude with respectGitIgnore=true.');
+            fail('❌ isExcluded failed for chronos.exclude with respectGitIgnore=true.');
         }
 
         // File in .gitignore (now true)
         if (managerWithGitIgnore.isExcluded('/project/secret.txt') === true) {
             console.log('✅ isExcluded returns true for .gitignore only with respectGitIgnore=true.');
         } else {
-            console.error('❌ isExcluded failed for .gitignore only with respectGitIgnore=true.');
+            fail('❌ isExcluded failed for .gitignore only with respectGitIgnore=true.');
         }
         if (managerWithGitIgnore.isExcluded('/project/another.log') === true) {
             console.log('✅ isExcluded returns true for .gitignore only with respectGitIgnore=true (glob).');
         } else {
-            console.error('❌ isExcluded failed for .gitignore only with respectGitIgnore=true (glob).');
+            fail('❌ isExcluded failed for .gitignore only with respectGitIgnore=true (glob).');
         }
 
         // File in both (still true)
@@ -137,7 +146,7 @@ async function runNewFeaturesTests() {
         if (managerWithGitIgnore.isExcluded('/project/combined.log') === true) {
             console.log('✅ isExcluded returns true for both with respectGitIgnore=true.');
         } else {
-            console.error('❌ isExcluded failed for both with respectGitIgnore=true.');
+            fail('❌ isExcluded failed for both with respectGitIgnore=true.');
         }
         mockChronosConfig.exclude = []; // Reset
 
@@ -145,7 +154,7 @@ async function runNewFeaturesTests() {
         if (managerWithGitIgnore.isExcluded('/project/another_normal.js') === false) {
             console.log('✅ isExcluded returns false for neither with respectGitIgnore=true.');
         } else {
-            console.error('❌ isExcluded failed for neither with respectGitIgnore=true.');
+            fail('❌ isExcluded failed for neither with respectGitIgnore=true.');
         }
         
         // Test 4.3: .gitignore negation patterns
@@ -156,12 +165,12 @@ async function runNewFeaturesTests() {
         if (managerWithGitIgnore.isExcluded('/project/build/ignored.js') === true) {
             console.log('✅ isExcluded returns true for file in ignored directory.');
         } else {
-            console.error('❌ isExcluded failed for file in ignored directory.');
+            fail('❌ isExcluded failed for file in ignored directory.');
         }
         if (managerWithGitIgnore.isExcluded('/project/build/keep.js') === false) {
             console.log('✅ isExcluded returns false for file explicitly unignored.');
         } else {
-            console.error('❌ isExcluded failed for file explicitly unignored.');
+            fail('❌ isExcluded failed for file explicitly unignored.');
         }
         
         // Clean up mock config
@@ -170,13 +179,18 @@ async function runNewFeaturesTests() {
         managerWithGitIgnore.config = managerWithGitIgnore.loadConfig(); // Reset manager config
         fsStore.clear(); // Clear mock filesystem
 
-        console.log('\n✅ All New Features Integration Tests Passed!');
+        if (failures === 0) console.log('\n✅ All New Features Integration Tests Passed!');
 
     } catch (e) {
-        console.error('❌ New Features Tests Failed:', e);
+        fail('❌ New Features Tests Failed:', e);
         console.error(e.stack);
         process.exit(1);
     }
 }
 
-runNewFeaturesTests();
+runNewFeaturesTests().then(() => {
+    if (failures > 0) {
+        console.error(`\n❌ ${failures} check(s) failed.`);
+        process.exit(1);
+    }
+});

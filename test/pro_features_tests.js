@@ -11,6 +11,13 @@ Module.prototype.require = function(request) {
     return originalRequire.apply(this, arguments);
 };
 
+// A failed check is counted, so that it reaches the exit code.
+let failures = 0;
+function fail(...what) {
+    failures++;
+    console.error(...what);
+}
+
 const { HistoryStorage } = require('../out/storage');
 
 async function runProTests() {
@@ -54,21 +61,21 @@ async function runProTests() {
         if (metaResults.length === 1 && metaResults[0].id === snap1) {
             console.log('✅ Metadata search found "Feature Alpha" label.');
         } else {
-            console.error('❌ Metadata search failed.');
+            fail('❌ Metadata search failed.');
         }
 
         const metaFail = await storage.search('hidden', false);
         if (metaFail.length === 0) {
             console.log('✅ Metadata search correctly skipped content string "hidden".');
         } else {
-            console.error('❌ Metadata search incorrectly found content string.');
+            fail('❌ Metadata search incorrectly found content string.');
         }
 
         const deepSuccess = await storage.search('hidden', true);
         if (deepSuccess.length === 1 && deepSuccess[0].id === snap2) {
             console.log('✅ Deep search found "hidden" inside file content.');
         } else {
-            console.error('❌ Deep search failed to find content string.');
+            fail('❌ Deep search failed to find content string.');
         }
 
 
@@ -102,7 +109,7 @@ async function runProTests() {
         if (!hasOld && hasPinned) {
             console.log('✅ Pruning successfully removed old snapshot but KEPT pinned snapshot.');
         } else {
-            console.error('❌ Pruning logic failed. Old exists:', hasOld, 'Pinned exists:', hasPinned);
+            fail('❌ Pruning logic failed. Old exists:', hasOld, 'Pinned exists:', hasPinned);
         }
 
         // --- Test 3: Toggle Pin API ---
@@ -115,7 +122,7 @@ async function runProTests() {
         if (newState === !initialState) {
             console.log('✅ togglePin correctly flipped the state.');
         } else {
-            console.error('❌ togglePin failed.');
+            fail('❌ togglePin failed.');
         }
 
     } catch (e) {
@@ -125,4 +132,9 @@ async function runProTests() {
     }
 }
 
-runProTests();
+runProTests().then(() => {
+    if (failures > 0) {
+        console.error(`\n❌ ${failures} check(s) failed.`);
+        process.exit(1);
+    }
+});

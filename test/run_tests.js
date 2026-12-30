@@ -11,6 +11,13 @@ Module.prototype.require = function(request) {
     return originalRequire.apply(this, arguments);
 };
 
+// A failed check is counted, so that it reaches the exit code.
+let failures = 0;
+function fail(...what) {
+    failures++;
+    console.error(...what);
+}
+
 // Helper to run tests
 async function runTests() {
     console.log('--- Starting Chronos Feature Tests ---');
@@ -67,7 +74,7 @@ async function runTests() {
         if (searchResults.length === 1 && searchResults[0].id === snapshotId) {
             console.log('✅ Search found the correct snapshot.');
         } else {
-            console.error('❌ Search failed. Found:', searchResults.length);
+            fail('❌ Search failed. Found:', searchResults.length);
         }
 
 
@@ -103,7 +110,7 @@ async function runTests() {
         if (activeItem && activeItem.count === 2) {
              console.log('✅ Activity View correctly counted 2 changes for active.ts.');
         } else {
-             console.error('❌ Activity View failed. Items:', activityItems);
+             fail('❌ Activity View failed. Items:', activityItems);
         }
 
 
@@ -136,7 +143,7 @@ async function runTests() {
         if (deletedItem && !secretItem) {
             console.log('✅ Deleted file "deleted.ts" detected correctly.');
         } else {
-            console.error('❌ Deleted file detection failed. Found:', deletedFiles.map(d => d.label));
+            fail('❌ Deleted file detection failed. Found:', deletedFiles.map(d => d.label));
         }
 
 
@@ -164,15 +171,23 @@ async function runTests() {
             
             // Test Discard
             await manager.stopExperiment(false);
-            console.log('✅ Experiment stopped (discard path triggered).');
+            if (!manager.activeExperiment) {
+                console.log('✅ Experiment stopped (discard path triggered).');
+            } else {
+                fail('❌ The experiment is still active after discarding it.');
+            }
         } else {
-            console.error('❌ Experiment start failed. Snapshots:', savedIndexData.snapshots.map(s => s.description));
+            fail('❌ Experiment start failed. Snapshots:', savedIndexData.snapshots.map(s => s.description));
         }
 
     } catch (e) {
-        console.error('Test Suite Failed:', e);
-        console.error(e.stack);
+        fail('❌ Test suite failed:', e);
     }
 }
 
-runTests();
+runTests().then(() => {
+    if (failures > 0) {
+        console.error(`\n❌ ${failures} check(s) failed.`);
+        process.exit(1);
+    }
+});

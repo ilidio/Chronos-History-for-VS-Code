@@ -151,4 +151,18 @@ if [ $? -ne 0 ]; then
     exit 1
 fi
 
+echo "🧪 Running New Features Tests..."
+node test/new_features_tests.js
+if [ $? -ne 0 ]; then
+    echo "❌ New Features tests failed!"
+    exit 1
+fi
+
+echo "🧪 Running Storage Path Tests..."
+node test/test_storage_paths.js
+if [ $? -ne 0 ]; then
+    echo "❌ Storage Path tests failed!"
+    exit 1
+fi
+
 echo "✅ All tests passed successfully!"
