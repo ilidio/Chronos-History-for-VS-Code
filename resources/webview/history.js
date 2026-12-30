@@ -355,7 +355,9 @@
         row = row || scroller.querySelector('.added, .removed');
         if (!row) return;
         row.classList.add('diff-target');
-        if (row.scrollIntoView) row.scrollIntoView({ block: 'center' });
+        // Only the diff scrolls: scrollIntoView would also move the page, which
+        // scrolls itself when the panel is short.
+        scroller.scrollTop += row.getBoundingClientRect().top - scroller.getBoundingClientRect().top - scroller.clientHeight / 2;
     }
 
     function showDiff(data) {
