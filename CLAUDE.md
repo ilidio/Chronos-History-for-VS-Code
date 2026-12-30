@@ -4,7 +4,7 @@ Instructions for Claude when working in this repository.
 
 ## Project
 
-**Chronos History** — a VS Code extension (`chronos-history`, v4.4.0) that provides a comprehensive local + Git history tracking system, enhanced with Google Gemini AI. Snapshots of file changes are captured automatically and browsed through a JetBrains-inspired table UI, graph, heatmap, and timeline views.
+**Chronos History** — a VS Code extension (`chronos-history`, v4.4.1) that provides a comprehensive local + Git history tracking system, enhanced with Google Gemini AI. Snapshots of file changes are captured automatically and browsed through a JetBrains-inspired table UI, graph, heatmap, and timeline views.
 
 - **Language:** TypeScript only.
 - **Entry point (runtime):** `./dist/extension.js` (bundled). Source entry: `src/extension.ts`.
