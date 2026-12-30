@@ -24,7 +24,14 @@ if [ $? -ne 0 ]; then
     exit 1
 fi
 
-echo "🧪 Running Comparison Tests..."
+echo "🧪 Running Comprehensive Tests..."
+node test/comprehensive_tests.js
+if [ $? -ne 0 ]; then
+    echo "❌ Comprehensive tests failed!"
+    exit 1
+fi
+
+echo "🧪 Running Comparison Tests (real git)..."
 node test/comparison_tests.js
 if [ $? -ne 0 ]; then
     echo "❌ Comparison tests failed!"
