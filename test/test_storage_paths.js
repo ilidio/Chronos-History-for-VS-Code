@@ -11,6 +11,13 @@ Module.prototype.require = function(request) {
     return originalRequire.apply(this, arguments);
 };
 
+// A failed check is counted, so that it reaches the exit code.
+let failures = 0;
+function fail(...what) {
+    failures++;
+    console.error(...what);
+}
+
 const { HistoryStorage } = require('../out/storage');
 
 async function testStoragePaths() {
@@ -54,7 +61,7 @@ async function testStoragePaths() {
         if (defaultStorage.fsPath.includes('globalStorage')) {
             console.log('✅ Correctly uses globalStorageUri by default.');
         } else {
-            console.error('❌ Default storage is unexpected:', defaultStorage.fsPath);
+            fail('❌ Default storage is unexpected:', defaultStorage.fsPath);
         }
 
         // 2. Save In Project Folder
@@ -73,7 +80,7 @@ async function testStoragePaths() {
         if (projectStorage.fsPath === expectedProjectPath || projectStorage.fsPath === expectedProjectPath.toLowerCase()) {
              console.log('✅ Correctly uses .history in project folder.');
         } else {
-             console.error(`❌ Project storage mismatch. Expected: ${expectedProjectPath}, Got: ${projectStorage.fsPath}`);
+             fail(`❌ Project storage mismatch. Expected: ${expectedProjectPath}, Got: ${projectStorage.fsPath}`);
         }
 
         // 3. Shared Global Storage (via customStoragePath)
@@ -92,10 +99,10 @@ async function testStoragePaths() {
              if (sharedStorage.fsPath.includes('Chronos-History-Visual-Studio-Extension-')) {
                  console.log('✅ Correctly appends project-specific subfolder with hash.');
              } else {
-                 console.error('❌ Missing project subfolder in global storage.');
+                 fail('❌ Missing project subfolder in global storage.');
              }
         } else {
-             console.error(`❌ Shared storage mismatch. Expected to start with: ${sharedPath}, Got: ${sharedStorage.fsPath}`);
+             fail(`❌ Shared storage mismatch. Expected to start with: ${sharedPath}, Got: ${sharedStorage.fsPath}`);
         }
 
         // 4. Test ~ expansion
@@ -109,12 +116,17 @@ async function testStoragePaths() {
         if (homeResolved === expectedHome || homeResolved === expectedHome.toLowerCase()) {
             console.log('✅ Correctly expanded ~ to home directory.');
         } else {
-            console.error(`❌ ~ Expansion failed. Expected: ${expectedHome}, Got: ${homeResolved}`);
+            fail(`❌ ~ Expansion failed. Expected: ${expectedHome}, Got: ${homeResolved}`);
         }
 
     } catch (e) {
-        console.error('Test failed with error:', e);
+        fail('❌ Test failed with error:', e);
     }
 }
 
-testStoragePaths();
+testStoragePaths().then(() => {
+    if (failures > 0) {
+        console.error(`\n❌ ${failures} check(s) failed.`);
+        process.exit(1);
+    }
+});
