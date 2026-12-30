@@ -75,6 +75,14 @@ export class TrackedBlock {
         return this.range && this.range.endLine < document.lineCount ? this.range : undefined;
     }
 
+    /**
+     * Where a restore put the block. The change event alone cannot always tell:
+     * filling a single empty line looks the same as pressing Enter under it.
+     */
+    placedAt(range: LineRange) {
+        if (this.range) this.range = range;
+    }
+
     dispose() {
         for (const listener of this.listeners) listener.dispose();
     }
@@ -94,6 +102,7 @@ export class TrackedBlock {
 function opensBelow(document: vscode.TextDocument, changes: readonly TextChange[]): boolean {
     if (changes.length !== 1 || !/^\r?\n/.test(changes[0].text)) return false;
     const { range, text } = changes[0];
+    if (range.start.line !== range.end.line || range.start.character !== range.end.character) return false;
     const inserted = text.split(/\r\n|\r|\n/);
     const tail = range.start.line + inserted.length - 1;
     return tail < document.lineCount && document.lineAt(tail).text === inserted[inserted.length - 1];
@@ -113,11 +122,18 @@ export async function restoreBlock(
     if (!target) return 'lost';
 
     const eol = document.eol === vscode.EndOfLine.CRLF ? '\r\n' : '\n';
-    const text = versionText.split(/\r?\n/).slice(versionRange.start, versionRange.end + 1).join(eol);
+    const lines = versionText.split(/\r?\n/).slice(versionRange.start, versionRange.end + 1);
     const edit = new vscode.WorkspaceEdit();
     edit.replace(document.uri, new vscode.Range(
         target.startLine, 0,
         target.endLine, document.lineAt(target.endLine).text.length
-    ), text);
-    return await vscode.workspace.applyEdit(edit) ? 'restored' : 'rejected';
+    ), lines.join(eol));
+    if (!await vscode.workspace.applyEdit(edit)) return 'rejected';
+
+    // Unless something else was typed in the meantime, which the events followed.
+    const placed = { startLine: target.startLine, endLine: target.startLine + lines.length - 1 };
+    if (placed.endLine < document.lineCount && lines.every((line, i) => document.lineAt(placed.startLine + i).text === line)) {
+        block.placedAt(placed);
+    }
+    return 'restored';
 }

@@ -151,6 +151,13 @@ if [ $? -ne 0 ]; then
     exit 1
 fi
 
+echo "🧪 Running Selection Restore Tests (real git)..."
+node test/selection_restore_tests.js
+if [ $? -ne 0 ]; then
+    echo "❌ Selection restore tests failed!"
+    exit 1
+fi
+
 echo "🧪 Running New Features Tests..."
 node test/new_features_tests.js
 if [ $? -ne 0 ]; then
