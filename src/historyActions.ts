@@ -6,6 +6,7 @@ import { GitService } from './git/gitService';
 import { AIService } from './ai/aiService';
 import { Snapshot, GitCommit } from './types';
 import { DiffPreview, HistoryActions, HistorySession } from './views/historySession';
+import { TrackedBlock } from './trackedBlock';
 import { readViewSettings } from './views/viewSettings';
 
 export interface ActionDependencies {
@@ -15,11 +16,13 @@ export interface ActionDependencies {
     aiService: AIService;
     /** Where a snapshot's file is on disk. */
     resolvePath: (snapshot: Snapshot) => vscode.Uri;
+    /** Puts back only the lines the list is about. */
+    restoreSelection: (snapshot: Snapshot, filePath: string, block: TrackedBlock) => Promise<void>;
 }
 
 /** What the history views' buttons do. */
 export function createHistoryActions(deps: ActionDependencies): HistoryActions {
-    const { storage, manager, gitService, aiService, resolvePath } = deps;
+    const { storage, manager, gitService, aiService, resolvePath, restoreSelection } = deps;
     const run = <T = unknown>(command: string, ...args: unknown[]) => vscode.commands.executeCommand<T>(command, ...args);
 
     const fileFor = (session: HistorySession, item: any): string =>
@@ -137,7 +140,9 @@ export function createHistoryActions(deps: ActionDependencies): HistoryActions {
             filePath: fileFor(session, item)
         }),
 
-        restore: (session, item) => run('chronos.restoreSnapshot', item.id, session.filePath || item.filePath),
+        restore: (session, item) => session.block && item.relevantRange
+            ? restoreSelection(item, session.filePath, session.block)
+            : run('chronos.restoreSnapshot', item.id, session.filePath || item.filePath),
 
         share: item => run('chronos.shareSnapshot', item),
 

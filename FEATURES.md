@@ -10,7 +10,7 @@ A local + Git history tracking system that auto-captures snapshots of file chang
 
 - **Automatic local snapshots** — captures file changes continuously, independent of Git.
 - **File history** (`Show History`) — per-file timeline of every snapshot, with **Session Replay** ("Code Cinema") playback controls.
-- **History for Selection** (`Show History for Selection`) — filters local snapshots to those touching the selected lines.
+- **History for Selection** (`Show History for Selection`) — filters local snapshots to those touching the selected lines, or the cursor's line when nothing is selected. **Restore Selection** puts back only those lines.
 - **Project History** (`Show Project History`) — global, chronological feed across the whole workspace, with **Deep Content Search** over snapshot contents.
 - **Recent Changes** (`Show Recent Changes`) — quick view of the latest modifications.
 - **Put Label** — manual named checkpoints, with **Snapshot Pinning** (pinned snapshots survive auto-pruning).
@@ -32,7 +32,7 @@ A local + Git history tracking system that auto-captures snapshots of file chang
 ## Git integration
 
 - **Show Git History** — Git commits for the current file.
-- **Git History for Selection** — `git log -L` on selected lines, with Compare-with-Current.
+- **Git History for Selection** — `git log -L` on the selected lines, or the cursor's line when nothing is selected, with Compare-with-Current. Lines not committed yet are reported as such.
 - **.gitignore-aware filtering** (`respectGitIgnore`).
 - Uses the git command line directly.
 

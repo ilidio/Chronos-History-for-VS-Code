@@ -167,21 +167,15 @@ async function runGitIntegrationTests() {
         const unanchored = await new HistoryFilter(storage, gitService).filterHistoryForSelection(
             index, mockVscode.Uri.file(workingFile), selection(1, 3)
         );
-        // The range drifts off the block, so the diff that changed the block no
-        // longer intersects it: the snapshot where it changed never makes the
-        // list at all.
+        // To git the block was newly written in snap-c, and with no signature to
+        // look for there is nothing better to go on. The trail says so and ends
+        // there: following the neighbouring lines instead would list versions
+        // of something else as if they were the block's.
         assertEqual(
-            unanchored.find(s => s.id === 'snap-b'), undefined,
-            'the snapshot where the block changed drops out of the timeline'
+            unanchored.map(s => s.id).join(','), 'snap-c',
+            'the trail ends at the snapshot where the lines were written'
         );
-        assert(unanchored.length < result.length, 'fewer snapshots are found than with an anchor');
-
-        const strayOldest = unanchored.find(s => s.id === 'snap-a');
-        const snapALines = fs.readFileSync(path.join(snapshots, 'snap-a'), 'utf8').split('\n');
-        assert(
-            snapALines[strayOldest.relevantRange.start].trim() !== FOO,
-            'and the range it kept following is no longer the block'
-        );
+        assertEqual(unanchored[0].rangeAnchoring, 'origin', 'which is reported as the origin');
 
         // ── Section 2: real git log -L ───────────────────────────────────────
         console.log('\n[Test 3] Real git log -L finds the commits that touched the lines');

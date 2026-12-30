@@ -306,6 +306,37 @@ async function testGit(kind) {
     check(page.errors.length === 0, 'no script errors ' + page.errors.map(String).join());
 }
 
+async function testRestoreButton(kind) {
+    console.log(`\n[${kind}] the restore button says what it restores`);
+    Object.keys(settings).forEach(k => delete settings[k]);
+    const rec = recordingActions();
+    const view = kind === 'editor' ? editorView(rec.actions) : panelView(rec.actions);
+    const { page, provider } = view;
+    let disposed = 0;
+    const block = { dispose: () => { disposed++; } };
+    const [ranged, plain] = snapshots();
+    ranged.relevantRange = { start: 1, end: 2 };
+
+    provider.show(localSession([ranged, plain], '/w/a.ts', { startLine: 1, endLine: 2 }, block));
+    view.resolve?.();
+    await tick();
+    const button = () => page.$(action('restore')).textContent;
+    await page.click(row('s2'));
+    check(button() === 'Restore Selection', 'a version of the selected lines: Restore Selection');
+    await page.click(action('restore'));
+    check(rec.calls.some(c => c.name === 'restore' && c.args[0].block === block), 'the action receives the followed block');
+    await page.click(row('s1'));
+    check(button() === 'Restore', 'an entry with no range is restored whole, and says so');
+
+    check(disposed === 0, 'the block is followed while its list is shown');
+    provider.show(localSession([ranged, plain], '/w/a.ts'));
+    await tick();
+    check(disposed === 1, 'and let go when another list replaces it');
+    await page.click(row('s2'));
+    check(button() === 'Restore', 'a list about the whole file: Restore');
+    check(page.errors.length === 0, 'no script errors ' + page.errors.map(String).join());
+}
+
 async function testSettings() {
     console.log('\n[settings] what a click does, and Explain');
     Object.keys(settings).forEach(k => delete settings[k]);
@@ -373,6 +404,7 @@ async function testGraph() {
             await testLocalButtons(kind, true);
             await testLocalButtons(kind, false);
             await testGit(kind);
+            await testRestoreButton(kind);
         }
         await testSettings();
         await testDiffScrollStaysInside();

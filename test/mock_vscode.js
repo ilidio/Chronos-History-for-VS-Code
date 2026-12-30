@@ -26,7 +26,7 @@ function setFileContent(uri, content) {
     fsStore.set(uri.toString(), Buffer.from(content));
 }
 
-const documentListeners = { open: [], save: [] };
+const documentListeners = { open: [], save: [], change: [], close: [] };
 
 const mockVscode = {
     Uri: MockUri,
@@ -196,6 +196,14 @@ const mockVscode = {
         onDidOpenTextDocument: (handler, thisArg) => {
             documentListeners.open.push(handler.bind(thisArg));
             return { dispose: () => {} };
+        },
+        onDidChangeTextDocument: (handler) => {
+            documentListeners.change.push(handler);
+            return { dispose: () => { documentListeners.change = documentListeners.change.filter(h => h !== handler); } };
+        },
+        onDidCloseTextDocument: (handler) => {
+            documentListeners.close.push(handler);
+            return { dispose: () => { documentListeners.close = documentListeners.close.filter(h => h !== handler); } };
         },
         /** Fires 'open' or 'save' at every handler registered so far. */
         fireDocumentEvent: async (kind, doc) => {

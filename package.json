@@ -428,7 +428,7 @@
         {
           "command": "chronos.showHistoryForSelection",
           "group": "1_local@2",
-          "when": "editorHasSelection"
+          "when": "editorTextFocus"
         },
         {
           "command": "chronos.showHistoryForContext",
@@ -442,7 +442,7 @@
         {
           "command": "chronos.gitHistoryForSelection",
           "group": "2_git@1",
-          "when": "editorHasSelection"
+          "when": "editorTextFocus"
         },
         {
           "command": "chronos.gitHistoryForContext",

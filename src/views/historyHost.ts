@@ -31,9 +31,14 @@ export class HistoryHost {
     }
 
     show(session: HistorySession) {
+        if (this.session !== session) this.session?.block?.dispose();
         this.session = session;
         this.last = undefined;
         this.load(true);
+    }
+
+    dispose() {
+        this.session?.block?.dispose();
     }
 
     private load(reset: boolean) {
@@ -46,6 +51,7 @@ export class HistoryHost {
             mode: session.mode,
             items: session.items,
             filePath: session.filePath,
+            block: !!session.block,
             settings,
             explainUnavailable: this.actions.explainUnavailable() ?? null,
             semanticUnavailable: this.actions.semanticUnavailable() ?? null

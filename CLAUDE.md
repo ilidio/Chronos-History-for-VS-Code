@@ -71,6 +71,7 @@ src/
   utils/contextResolver.ts  Resolves the enclosing function/class around the cursor
   utils/fileSafety.ts   Path and file-write guards shared by storage and restore
   ai/promptSafety.ts    Diff compaction and secret withholding before any prompt
+  trackedBlock.ts       Follows a selected block through edits; restores only it
   experiment.ts         Experiment sessions (start, keep, discard all changes)
   historyActions.ts     What the history views' buttons do, without any view code
   views/                Webview + tree-data providers (graph, heatmap, activity,
@@ -91,6 +92,23 @@ buffer, so `mapRangeToHead()` uses `getUncommittedHunksForText()` with
 the user gets a plausible commit list about the wrong lines. Real-git cases are
 in `test/git_integration_tests.js` (Tests 8-9 saved, 12-14 unsaved) and the
 real-editor case in `test/integration/suite/context_availability.test.js`.
+
+### Lines an older version does not have
+
+When a diff only added the whole range (`isRangeNew()`), the older version has
+nothing to map it to, and the nearest lines there belong to something else. The
+trail ends there: Git says the lines are not committed yet, and the local walk
+marks the newer snapshot as the origin (with an anchor, only if the signature is
+not found elsewhere). This also protects Restore Selection, which writes a
+version's `relevantRange` back into the file: a wrong range there is not a
+misleading row but the wrong code in the user's file. `rangeApproximate` marks
+ranges whose height is a guess, and restoring one asks first.
+
+The list does not block the editor, so `TrackedBlock` (`src/trackedBlock.ts`)
+follows the selected lines through document changes. If an edit crosses an edge
+of the block, or the file comes back different after being closed, the block is
+lost and nothing is written. Real-editor cases are in
+`test/integration/suite/selection_restore.test.js`.
 
 ### What `git log -L` cannot do
 

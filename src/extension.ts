@@ -23,7 +23,8 @@ import { Snapshot, GitCommit, GitHistoryConfig, GitRangeHistory } from './types'
 import { getChronosTempDir, tempFileName } from './tempFiles';
 import { asRange } from './utils/rangeMapper';
 import { resolveContextForEditor, ResolvedContext } from './utils/contextResolver';
-import { LineRange, mapRangeBackwards, parseHunks } from './utils/rangeMapper';
+import { restoreBlock, TrackedBlock } from './trackedBlock';
+import { LineRange, isRangeNew, mapRangeBackwards, parseHunks } from './utils/rangeMapper';
 
 let storage: HistoryStorage;
 let manager: HistoryManager;
@@ -58,7 +59,8 @@ export function activate(context: vscode.ExtensionContext) {
         
         const actions = createHistoryActions({
             storage, manager, gitService, aiService,
-            resolvePath: snapshot => resolveSnapshotUri(snapshot.filePath, snapshot.id)
+            resolvePath: snapshot => resolveSnapshotUri(snapshot.filePath, snapshot.id),
+            restoreSelection
         });
         viewProvider = new HistoryViewProvider(context.extensionUri, actions);
         panelProvider = new HistoryPanelProvider(context.extensionUri, actions);
@@ -710,6 +712,19 @@ async function showHistoryForContext() {
  * up filtering the local timeline down to a line range.
  */
 async function showLocalHistoryForRange(editor: vscode.TextEditor, range: vscode.Range, anchor?: RangeAnchor) {
+    const uri = editor.document.uri;
+    // Followed from here on: the user can keep typing while the list is built.
+    const tracked = new TrackedBlock(uri, { startLine: range.start.line, endLine: inclusiveEndLine(range) });
+    let shown = false;
+    try {
+        shown = await presentLocalHistoryForRange(editor, range, tracked, anchor);
+    } finally {
+        if (!shown) tracked.dispose();
+    }
+}
+
+/** Returns whether a list about the range was opened, which then owns `tracked`. */
+async function presentLocalHistoryForRange(editor: vscode.TextEditor, range: vscode.Range, tracked: TrackedBlock, anchor?: RangeAnchor): Promise<boolean> {
     await ensureStorage();
     const uri = editor.document.uri;
     const history = await storage.getHistoryForFile(uri);
@@ -721,11 +736,11 @@ async function showLocalHistoryForRange(editor: vscode.TextEditor, range: vscode
     const isFullFile = range.start.line === 0 && range.end.line >= docLineCount - 1;
     if (isFullFile) {
         showHistory(uri);
-        return;
+        return false;
     }
 
     try {
-        const { relevant: filtered, unreadable } = await historyFilter.filterHistoryForRange(history, uri, range, anchor);
+        const { relevant: filtered, unreadable, newerThanHistory } = await historyFilter.filterHistoryForRange(history, uri, range, anchor);
         const block = anchor?.signatureLine
             ? `"${truncate(anchor.signatureLine, 40)}"`
             : `lines ${range.start.line + 1}-${inclusiveEndLine(range) + 1}`;
@@ -737,7 +752,7 @@ async function showLocalHistoryForRange(editor: vscode.TextEditor, range: vscode
                 // better than a notification in the corner, which is easy to
                 // miss entirely — it just looks like the command did nothing.
                 showHistory(uri);
-                return;
+                return false;
             }
 
             // An empty result has two very different causes, and saying the
@@ -756,17 +771,20 @@ async function showLocalHistoryForRange(editor: vscode.TextEditor, range: vscode
                 );
                 if (choice === 'Show Full History') showHistory(uri);
                 else if (choice === 'Run Diagnostics') vscode.commands.executeCommand('chronos.runDiagnostics');
-                return;
+                return false;
             }
 
             // There is history, all of it readable, and none of it touched this
             // block. Worth saying, and worth saying loudly enough to be noticed.
+            const why = newerThanHistory
+                ? `${block} ${anchor || range.start.line === inclusiveEndLine(range) ? 'is' : 'are'} newer than the last snapshot of this file, so there is no earlier version yet.`
+                : `none of the ${history.length} snapshots of this file changed ${block}.`;
             const choice = await vscode.window.showWarningMessage(
-                `Chronos: none of the ${history.length} snapshots of this file changed ${block}.`,
+                `Chronos: ${why}`,
                 'Show Full History'
             );
             if (choice === 'Show Full History') showHistory(uri);
-            return;
+            return false;
         }
         if (unreadable.length > 0) {
             // The list is usable but incomplete. A status bar message says so
@@ -777,9 +795,11 @@ async function showLocalHistoryForRange(editor: vscode.TextEditor, range: vscode
             );
         }
 
-        present(localSession(filtered, uri.fsPath, range));
+        present(localSession(filtered, uri.fsPath, range, tracked));
+        return true;
     } catch (e) {
         vscode.window.showErrorMessage('Failed to show selection history: ' + e);
+        return false;
     }
 }
 
@@ -976,6 +996,42 @@ async function restoreSnapshot(snapshotId?: string, filePath?: string) {
     }
 }
 
+/** "Restore Selection": one version's lines back in place of the selected ones. */
+async function restoreSelection(snapshot: Snapshot, filePath: string, block: TrackedBlock): Promise<void> {
+    await ensureStorage();
+    const fileUri = vscode.Uri.file(filePath);
+    if (!snapshot.relevantRange) return;
+    const snapshotUri = await snapshotContentUri(snapshot, fileUri);
+    if (!snapshotUri) return;
+
+    if (snapshot.rangeApproximate) {
+        const { start, end } = snapshot.relevantRange;
+        const choice = await vscode.window.showWarningMessage(
+            `Chronos: the block was somewhere else in this version, so where it ended there is a guess: lines ${start + 1}-${end + 1}. Check the diff before relying on it.`,
+            { modal: true },
+            'Restore These Lines'
+        );
+        if (choice !== 'Restore These Lines') return;
+    }
+
+    try {
+        const content = new TextDecoder().decode(await vscode.workspace.fs.readFile(snapshotUri));
+        const document = await vscode.workspace.openTextDocument(fileUri);
+        const outcome = await restoreBlock(document, block, content, snapshot.relevantRange);
+        if (outcome === 'lost') {
+            vscode.window.showWarningMessage('Chronos: the edges of the selected lines were edited since this list was opened, so nothing was restored. Select the lines again and reopen their history.');
+            return;
+        }
+        if (outcome === 'rejected') {
+            vscode.window.showErrorMessage('Chronos: VS Code did not accept the edit, so nothing was restored.');
+            return;
+        }
+        await vscode.window.showTextDocument(document);
+    } catch (e) {
+        vscode.window.showErrorMessage('Failed to restore: ' + e);
+    }
+}
+
 async function showGitHistory() {
     const editor = vscode.window.activeTextEditor;
     if (!editor) return;
@@ -992,7 +1048,7 @@ async function gitHistoryForSelection() {
     const editor = vscode.window.activeTextEditor;
     if (!editor) return;
     const selection = editor.selection;
-    if (selection.isEmpty) return;
+    // With nothing selected this is the line the cursor is on.
     await showGitHistoryForRange(editor, selection.start.line, selection.end.line);
 }
 
@@ -1023,6 +1079,10 @@ async function showGitHistoryForRange(editor: vscode.TextEditor, startLine: numb
     // them against HEAD, so anything changed above the range — saved or not —
     // would shift it.
     const headRange = await mapRangeToHead(editor.document, { startLine, endLine });
+    if (!headRange) {
+        await reportUncommittedRange(editor, startLine, endLine, namePath);
+        return;
+    }
     const range: ViewRange = { ...headRange, bufferStartLine: startLine, bufferEndLine: endLine };
     try {
         const history = await gitService.getHistoryForSelection(filePath, range.startLine, range.endLine, getGitHistoryConfig());
@@ -1056,6 +1116,29 @@ async function showGitHistoryForRange(editor: vscode.TextEditor, startLine: numb
     } catch (e) {
         vscode.window.showErrorMessage('Failed to show git history for selection: ' + e);
     }
+}
+
+/**
+ * Lines written since the last commit have no Git history of their own. A named
+ * block may have been moved here, though, and its name can still be traced.
+ */
+async function reportUncommittedRange(editor: vscode.TextEditor, startLine: number, endLine: number, namePath?: string) {
+    const filePath = editor.document.uri.fsPath;
+    const traced = namePath ? await traceSymbolHistory(filePath, namePath) : undefined;
+    if (traced) {
+        presentGitHistory(traced.commits, filePath, undefined);
+        vscode.window.setStatusBarMessage(`$(history) Chronos: these lines are not committed yet; showing commits that ${traced.how} "${traced.symbol}"`, 8000);
+        return;
+    }
+
+    const lines = startLine === endLine ? `line ${startLine + 1} is` : `lines ${startLine + 1}-${endLine + 1} are`;
+    const range = new vscode.Range(startLine, 0, endLine, 1);
+    void vscode.window.showInformationMessage(
+        `Chronos: ${lines} not committed yet, so Git has no history for ${startLine === endLine ? 'it' : 'them'}.`,
+        'Show Local History'
+    ).then(choice => {
+        if (choice === 'Show Local History') void showLocalHistoryForRange(editor, range);
+    });
 }
 
 /**
@@ -1183,8 +1266,11 @@ interface ViewRange extends LineRange {
  * `git log -L` as literal line numbers and answered with the history of
  * whatever HEAD holds there — a plausible-looking list about the wrong lines.
  * When the document is dirty its own text is diffed against HEAD instead.
+ *
+ * Nothing when HEAD has none of these lines: asking about their neighbours
+ * would show somebody else's history as theirs.
  */
-async function mapRangeToHead(document: vscode.TextDocument, range: LineRange): Promise<LineRange> {
+async function mapRangeToHead(document: vscode.TextDocument, range: LineRange): Promise<LineRange | undefined> {
     const filePath = document.uri.fsPath;
     try {
         const raw = document.isDirty
@@ -1192,6 +1278,7 @@ async function mapRangeToHead(document: vscode.TextDocument, range: LineRange): 
             : await gitService.getUncommittedHunks(filePath);
         const hunks = parseHunks(raw);
         if (hunks.length === 0) return range;
+        if (isRangeNew(range, hunks)) return undefined;
         const mapped = mapRangeBackwards(range, hunks);
         const against = document.isDirty ? 'unsaved buffer' : 'working tree';
         console.log(`[Chronos] Mapped buffer range ${range.startLine}-${range.endLine} onto HEAD as ${mapped.startLine}-${mapped.endLine} (via the ${against})`);

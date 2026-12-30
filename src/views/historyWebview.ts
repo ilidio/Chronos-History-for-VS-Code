@@ -23,6 +23,7 @@ export class HistoryViewProvider {
             });
             this.panel.onDidDispose(() => {
                 this.panel = undefined;
+                this.host?.dispose();
                 this.host = undefined;
             });
             this.host = new HistoryHost(this.panel.webview, this.extensionUri, this.actions);
