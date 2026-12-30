@@ -1,6 +1,6 @@
 # Chronos History — Feature Summary
 
-**Version 4.3.9** · VS Code extension (`chronos-history`) · TypeScript · VS Code engine `^1.95.0`
+**Version 4.4.0** · VS Code extension (`chronos-history`) · TypeScript · VS Code engine `^1.95.0`
 
 A local + Git history tracking system that auto-captures snapshots of file changes and browses them through a JetBrains-inspired UI, enhanced with Google Gemini AI.
 
