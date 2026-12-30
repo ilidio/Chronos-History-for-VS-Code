@@ -1,18 +1,41 @@
 const Module = require('module');
 const originalRequire = Module.prototype.require;
 const path = require('path');
-const { mockVscode, fsStore } = require('./mock_vscode');
-const { GoogleGenAI } = require("@google/genai");
+const { mockVscode, setFileContent } = require('./mock_vscode');
+const fs = require('fs');
 
-// CONFIGURATION PROVIDED BY USER
-const apiKey = "AIzaSyBBE38sDhriz8ZsP_0hAj84qDKNATnxi0M";
-const modelId = "gemini-3-flash-preview";
+// The AI part talks to the real Gemini, so it runs only when asked for:
+//   CHRONOS_LIVE_AI=1 node test/comprehensive_tests.js
+// with the key in .gemini.test.json ({ apiKey, modelId }, gitignored).
+function liveAIConfig() {
+    if (process.env.CHRONOS_LIVE_AI !== '1') return { skip: 'set CHRONOS_LIVE_AI=1 to run it' };
+    const file = path.join(__dirname, '..', '.gemini.test.json');
+    if (!fs.existsSync(file)) return { skip: 'there is no .gemini.test.json' };
+    const { apiKey, modelId } = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!apiKey || apiKey.includes('YOUR_API_KEY')) return { skip: '.gemini.test.json holds no key' };
+    return { apiKey, modelId };
+}
 
 // Mock modules
 Module.prototype.require = function(request) {
     if (request === 'vscode') return mockVscode;
     return originalRequire.apply(this, arguments);
 };
+
+let failures = 0;
+function check(ok, what, detail) {
+    if (ok) {
+        console.log(`✅ ${what}`);
+    } else {
+        failures++;
+        console.error(`❌ ${what}`, detail === undefined ? '' : detail);
+    }
+}
+
+/** The service answers with a message when it fails, so any text is not enough. */
+function isAnswer(text) {
+    return typeof text === 'string' && text.trim() !== '' && !/^(Error:|AI Client not initialized)/.test(text);
+}
 
 async function runComprehensiveTests() {
     console.log('--- Starting Chronos Comprehensive Tests ---');
@@ -36,11 +59,7 @@ async function runComprehensiveTests() {
         const diff = '--- a\n+++ b\n@@ -1,1 +1,2 @@\n context\n-old\n+new 1\n+new 2';
         // Accessing private method for test
         const mag = manager.parseMagnitude(diff);
-        if (mag.added === 2 && mag.deleted === 1) {
-            console.log('✅ Magnitude parsing PASSED');
-        } else {
-            console.error('❌ Magnitude parsing FAILED:', mag);
-        }
+        check(mag.added === 2 && mag.deleted === 1, 'counts two added lines and one deleted', mag);
 
         // --- 2. LOGIC TEST: Clustering ---
         console.log('\n[Test 2] Snapshot Clustering');
@@ -52,43 +71,33 @@ async function runComprehensiveTests() {
             { id: 'd', timestamp: t - 1000000 } // 16 min
         ];
         const clustered = manager.clusterSnapshots(snaps);
-        if (clustered.length === 2 && clustered[0].type === 'cluster') {
-            console.log('✅ Clustering PASSED');
-        } else {
-            console.error('❌ Clustering FAILED:', clustered.length);
-        }
+        check(clustered.length === 2 && clustered[0].type === 'cluster' && clustered[0].items.length === 3 && clustered[1].id === 'd',
+            'the three close snapshots are grouped, the distant one is not', clustered);
 
         // --- 3. AI INTEGRATION TEST ---
         console.log('\n[Test 3] AI Integration (Gemini)');
         
-        // Mocking config
-        mockVscode.workspace.getConfiguration = (section) => {
-            if (section === 'chronos.ai') {
-                return {
-                    get: (k, d) => (k === 'apiKey' ? apiKey : (k === 'model' ? modelId : d))
-                };
-            }
-            return { get: (k, d) => d };
-        };
-        aiService.init();
-
-        console.log('Calling Gemini...');
-        const summary = await aiService.summarizeDiff(diff);
-        console.log('AI Summary:', summary);
-        
-        const explanation = await aiService.explainDiff(diff);
-        console.log('AI Explanation:', explanation);
-
-        const commitMsg = await aiService.generateCommitMessage(diff);
-        console.log('AI Commit Message:', commitMsg);
-
-        const searchRes = await aiService.semanticSearch("Fix old logic", JSON.stringify([{id:'1', label: 'Fixed old bug'}]))
-        console.log('AI Semantic Search IDs:', searchRes);
-
-        if (summary && explanation && commitMsg && searchRes) {
-            console.log('✅ AI Integration PASSED');
+        const live = liveAIConfig();
+        if (live.skip) {
+            console.log(`⚠️  SKIPPED, the AI was not tested: ${live.skip}.`);
         } else {
-            console.error('❌ AI Integration FAILED (missing results)');
+            const originalConfiguration = mockVscode.workspace.getConfiguration;
+            mockVscode.workspace.getConfiguration = (section) => ({
+                get: (k, d) => section !== 'chronos.ai' ? d : k === 'apiKey' ? live.apiKey : k === 'model' ? (live.modelId || d) : d
+            });
+            try {
+                aiService.init();
+                const summary = await aiService.summarizeDiff(diff);
+                check(isAnswer(summary), 'summarizes a diff', summary);
+                const explanation = await aiService.explainDiff(diff);
+                check(isAnswer(explanation), 'explains a diff', explanation);
+                const commitMsg = await aiService.generateCommitMessage(diff);
+                check(isAnswer(commitMsg), 'writes a commit message', commitMsg);
+                const found = await aiService.semanticSearch('Fix old logic', JSON.stringify([{ id: '1', label: 'Fixed old bug' }]));
+                check(isAnswer(found) && /\b1\b/.test(found), 'finds the matching snapshot', found);
+            } finally {
+                mockVscode.workspace.getConfiguration = originalConfiguration;
+            }
         }
 
         // --- 4. CORE TEST: History Filter (Regression) ---
@@ -96,16 +105,13 @@ async function runComprehensiveTests() {
         // Mock git diff for filter
         gitService.getDiff = async () => '@@ -1,1 +1,1 @@\n-old\n+new';
         storage.getSnapshotUri = async (s) => mockVscode.Uri.file('/tmp/' + s.id);
+        setFileContent(mockVscode.Uri.file('/tmp/h1'), 'old\n');
         
         const history = [{ id: 'h1', timestamp: Date.now(), filePath: 'test.ts', eventType: 'save', storagePath: 'h1' }];
         const sel = new mockVscode.Range(0, 0, 1, 0);
         
         const filtered = await filter.filterHistoryForSelection(history, mockVscode.Uri.file('/test.ts'), sel);
-        if (filtered.length > 0 && filtered[0].relevantRange) {
-            console.log('✅ History Filter regression test PASSED');
-        } else {
-            console.error('❌ History Filter FAILED (range missing)');
-        }
+        check(filtered.length === 1 && filtered[0].id === 'h1' && !!filtered[0].relevantRange, 'the version is kept, with its range', filtered);
 
         // --- 5. REGRESSION CHECK: Registered Commands ---
         console.log('\n[Test 5] Regression Check (Registered Commands)');
@@ -116,18 +122,18 @@ async function runComprehensiveTests() {
         
         const commands = mockVscode.commands.getCommands();
         const necessary = ['_chronos.openDiff', '_chronos.openDiffGit', 'chronos.generateCommitMessage'];
-        let missing = 0;
-        necessary.forEach(c => {
-            if (!commands.has(c)) {
-                console.error(`❌ Regression: Command ${c} is NOT registered!`);
-                missing++;
-            }
-        });
-        if (missing === 0) console.log('✅ All necessary internal/AI commands are registered.');
+        necessary.forEach(c => check(commands.has(c), `${c} is registered`));
 
     } catch (e) {
-        console.error('Test Suite Exception:', e);
+        failures++;
+        console.error('❌ Test Suite Exception:', e);
     }
+
+    if (failures) console.error(`\n❌ ${failures} comprehensive check(s) failed.`);
+    else console.log('\n✅ All comprehensive checks passed.');
+    process.exitCode = failures ? 1 : 0;
 }
 
+// Stays a failure unless the run reaches its end.
+process.exitCode = 1;
 runComprehensiveTests();

@@ -1,6 +1,12 @@
+// Workspace churn and commit-range diffs, against a real throwaway repository,
+// and the resolution of a snapshot to its content. Only vscode is mocked.
 const Module = require('module');
 const originalRequire = Module.prototype.require;
-const { mockVscode, fsStore } = require('./mock_vscode');
+const cp = require('child_process');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { mockVscode } = require('./mock_vscode');
 
 // Mock vscode module
 Module.prototype.require = function(request) {
@@ -10,59 +16,103 @@ Module.prototype.require = function(request) {
     return originalRequire.apply(this, arguments);
 };
 
+// Inherited by the git the service runs, so nobody's own settings take part.
+Object.assign(process.env, {
+    GIT_AUTHOR_NAME: 'Chronos Test',
+    GIT_AUTHOR_EMAIL: 'test@example.invalid',
+    GIT_COMMITTER_NAME: 'Chronos Test',
+    GIT_COMMITTER_EMAIL: 'test@example.invalid',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_SYSTEM: '/dev/null'
+});
+
 const { GitService } = require('../out/git/gitService');
 const { HistoryStorage } = require('../out/storage');
+
+let failures = 0;
+function check(ok, what, detail) {
+    if (ok) {
+        console.log(`✅ ${what}`);
+    } else {
+        failures++;
+        console.error(`❌ ${what}`, detail === undefined ? '' : detail);
+    }
+}
+
+function useWorkspace(root) {
+    const folder = { uri: mockVscode.Uri.file(root), name: 'workspace', index: 0 };
+    mockVscode.workspace.workspaceFolders = [folder];
+    mockVscode.workspace.getWorkspaceFolder = () => folder;
+}
 
 async function runComparisonTests() {
     console.log('\n--- Starting Chronos Comparison Features Tests ---');
 
+    // realpath: on macOS the temporary folder is a symlink, and git reports the target.
+    const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'chronos-comparison-')));
     try {
+        const git = (...args) => cp.execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+        const file = path.join(repo, 'file.ts');
+        const write = (...lines) => fs.writeFileSync(file, lines.join('\n') + '\n');
+        const commit = message => { git('add', '-A'); git('commit', '-q', '-m', message); return git('rev-parse', 'HEAD'); };
+
+        git('init', '-q');
+        write('one', 'two', 'three');
+        const first = commit('first');
+        write('one', 'TWO', 'three', 'four');
+        // A second file in the same commit, which the diff of file.ts must leave out.
+        fs.writeFileSync(path.join(repo, 'other.ts'), 'unrelated\n');
+        const second = commit('second');
+
+        useWorkspace(repo);
         const gitService = new GitService();
-        const context = new mockVscode.ExtensionContext();
-        const storage = new HistoryStorage(context);
-        await storage.init();
 
-        // --- Test 1: Git Churn Calculation ---
         console.log('\n[Test 1] Git Workspace Churn');
+        const clean = await gitService.getWorkspaceChurn();
+        check(clean.added === 0 && clean.deleted === 0, 'nothing is counted when nothing changed', clean);
+        write('one', 'three', 'five', 'six', 'seven');
         const churn = await gitService.getWorkspaceChurn();
-        // Since we are in a mock/real git environment mismatch, we expect it to at least run
-        console.log('Detected Churn:', churn);
-        if (typeof churn.added === 'number' && typeof churn.deleted === 'number') {
-            console.log('✅ Churn calculation returned numeric values.');
-        } else {
-            console.error('❌ Churn calculation failed.');
-        }
+        // Against HEAD: "TWO" and "four" are gone; "five", "six" and "seven" are new.
+        check(churn.added === 3 && churn.deleted === 2, 'uncommitted lines are counted: +3 -2', churn);
 
-        // --- Test 2: Git Commit Range Diff (Mocked) ---
         console.log('\n[Test 2] Git Commit Range Diff');
-        // We can't easily run real git diffs in the mock, but we can verify the method exists and handles empty/error cases
-        const diff = await gitService.getCommitDiff('hash1', 'hash2', '/workspace/file.ts', 0, 10);
-        if (typeof diff === 'string') {
-            console.log('✅ getCommitDiff executed successfully.');
-        } else {
-            console.error('❌ getCommitDiff failed.');
-        }
+        const changed = diff => diff.split('\n').filter(l => /^[+-](?![+-]{2} )/.test(l)).join(' ');
+        const forward = await gitService.getCommitDiff(first, second, file);
+        check(changed(forward) === '-two +TWO +four', 'the diff holds exactly what changed in the file', forward);
+        check(forward.includes('\n one\n') && !forward.includes('other.ts'), 'with its context, and no other file', forward);
+        const backward = await gitService.getCommitDiff(second, first, file);
+        check(changed(backward) === '-TWO +two -four', 'the order of the commits is respected', backward);
+
+        const warn = console.warn;
+        console.warn = () => {};
+        const unknown = await gitService.getCommitDiff('0'.repeat(40), second, file).finally(() => { console.warn = warn; });
+        check(unknown.startsWith('Error calculating diff:'), 'an unknown commit is reported, not shown as "no changes"', unknown);
 
         // --- Test 3: Local Snapshot URI Resolution ---
         console.log('\n[Test 3] Snapshot URI Resolution');
+        useWorkspace('/workspace');
+        const storage = new HistoryStorage(new mockVscode.ExtensionContext());
+        await storage.init();
         const snapshot = {
             id: 'snap-xyz',
             storagePath: 'snap-xyz',
             filePath: 'test.ts'
         };
-        const fileUri = mockVscode.Uri.file('/workspace/test.ts');
-        const snapUri = await storage.getSnapshotUri(snapshot, fileUri);
-        
-        if (snapUri.fsPath.includes('snap-xyz')) {
-            console.log('✅ Snapshot URI resolved correctly to storage path.');
-        } else {
-            console.error('❌ Snapshot URI resolution failed. Path:', snapUri.fsPath);
-        }
-
+        const snapUri = await storage.getSnapshotUri(snapshot, mockVscode.Uri.file('/workspace/test.ts'));
+        check(path.basename(snapUri.fsPath) === 'snap-xyz' && snapUri.fsPath.startsWith('/globalStorage/'),
+            'the snapshot resolves to its content in the storage folder', snapUri.fsPath);
     } catch (e) {
-        console.error('Comparison Tests Failed:', e);
-        process.exit(1);
+        failures++;
+        console.error('❌ Comparison Tests Failed:', e);
+    } finally {
+        fs.rmSync(repo, { recursive: true, force: true });
     }
+
+    if (failures) console.error(`\n❌ ${failures} comparison check(s) failed.`);
+    else console.log('\n✅ All comparison checks passed.');
+    process.exitCode = failures ? 1 : 0;
 }
 
+// Stays a failure unless the run reaches its end.
+process.exitCode = 1;
 runComparisonTests();
