@@ -22,25 +22,26 @@ button:disabled { opacity: 0.45; cursor: default; }
 #replayPos:not(:empty) { margin-left: 4px; font-size: 0.8em; font-variant-numeric: tabular-nums; opacity: 0.7; }
 .spacer { flex: 1; }
 #banner { background: var(--vscode-editorInfo-background, var(--vscode-editor-lineHighlightBackground)); color: var(--vscode-editorInfo-foreground); }
-#main { flex: 1; display: flex; flex-direction: column; min-height: 120px; }
-body.has-selection #main { min-height: 160px; }
-body.has-diff #main { min-height: 320px; }
-body.has-diff.pos-right #main { min-height: 240px; }
-#preview { display: flex; flex-direction: column; min-height: 0; overflow: auto; }
-body.has-diff #preview { flex: 1; }
-#history { flex: 1; overflow: auto; min-height: 96px; min-width: 0; }
+/* No fixed height here: the page grows by what the preview needs, so the preview
+ * never needs a scrollbar of its own. That relies on #diffContent and #history
+ * not counting their content, hence the 0px basis and the size container. */
+#main { flex: 1 0 auto; display: flex; flex-direction: column; }
+#preview { flex: none; display: flex; flex-direction: column; }
+body.has-diff #preview { flex: 1 0 0px; }
+#history { flex: 1 0 0px; overflow: auto; min-height: 96px; min-width: 0; container-type: size; }
 body.pos-bottom #preview { order: 2; border-top: 1px solid var(--vscode-panel-border); }
 body.pos-right #main { flex-direction: row; }
 body.pos-right #preview { order: 2; border-left: 1px solid var(--vscode-panel-border); }
+body.pos-right #history { flex: 1; }
 body.pos-right.has-selection #preview { flex: 1; min-width: 0; }
 #info { margin-right: 6px; font-size: 0.85em; font-weight: 600; font-variant-numeric: tabular-nums; }
 #explanation { flex-shrink: 0; margin: 8px 12px; padding: 8px 10px; border-radius: 4px; background: var(--vscode-editor-lineHighlightBackground); font-size: 0.85em; white-space: pre-wrap; max-height: 40vh; overflow: auto; }
 #btnCloseExplanation { float: right; }
-#diff { flex: 1; display: flex; flex-direction: column; min-height: 130px; }
+#diff { flex: 1 0 0px; display: flex; flex-direction: column; }
 #diffTag { font-size: 0.7em; font-weight: 600; letter-spacing: 0.04em; padding: 2px 6px; border-radius: 4px; background: var(--vscode-badge-background); color: var(--vscode-badge-foreground); }
 #diffTitle { font-size: 0.85em; font-weight: bold; }
 #diffPath { flex: 1 1 24px; min-width: 0; font-family: var(--vscode-editor-font-family); font-size: 0.8em; opacity: 0.7; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#diffContent { flex: 1; overflow: auto; min-height: 90px; font-family: var(--vscode-editor-font-family); font-size: 0.9em; line-height: 1.4; }
+#diffContent { flex: 1 0 0px; overflow: auto; min-height: 90px; font-family: var(--vscode-editor-font-family); font-size: 0.9em; line-height: 1.4; }
 .sbs { display: flex; height: 100%; }
 .side { flex: 1; overflow: auto; border-right: 1px solid var(--vscode-panel-border); }
 /* Opaque, or the code scrolling underneath shows through the title. */
@@ -55,8 +56,8 @@ body.pos-right.has-selection #preview { flex: 1; min-width: 0; }
 .line.diff-target { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
 .note { padding: 16px 12px; opacity: 0.6; white-space: pre-wrap; }
 #notice { padding: 8px 12px; font-size: 0.85em; opacity: 0.7; }
-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
-th { position: sticky; top: 0; z-index: 1; text-align: left; padding: 5px 12px; font-size: 0.75em; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--vscode-descriptionForeground, var(--vscode-foreground)); cursor: pointer; user-select: none; background: var(--vscode-sideBar-background); border-bottom: 1px solid var(--vscode-panel-border); }
+table { width: 100%; min-width: 400px; border-collapse: collapse; table-layout: fixed; }
+th { position: sticky; top: 0; z-index: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; padding: 5px 12px; font-size: 0.75em; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--vscode-descriptionForeground, var(--vscode-foreground)); cursor: pointer; user-select: none; background: var(--vscode-sideBar-background); border-bottom: 1px solid var(--vscode-panel-border); }
 td { height: 26px; padding: 2px 12px; line-height: 18px; font-size: 0.85em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 th.col-time { width: 190px; } th.col-type, th.col-version { width: 90px; } th.col-author { width: 130px; } th.col-compare { width: 52px; cursor: default; }
 .row { cursor: pointer; }
@@ -66,12 +67,13 @@ th.col-time { width: 190px; } th.col-type, th.col-version { width: 90px; } th.co
 .row .btn-compare { opacity: 0; height: 18px; padding: 0 6px; }
 .row:hover .btn-compare, .row.source .btn-compare, .row .btn-compare:focus, body.comparing .row .btn-compare { opacity: 1; }
 .card { display: flex; flex-direction: column; gap: 4px; padding: 8px 12px; border-bottom: 1px solid var(--vscode-panel-border); }
-.card-head { display: flex; gap: 8px; align-items: center; font-size: 0.85em; }
+.card-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 0.85em; }
 .badge { padding: 1px 6px; border-radius: 8px; background: var(--vscode-badge-background); color: var(--vscode-badge-foreground); }
 .plus { color: var(--vscode-gitDecoration-addedResourceForeground, #3fb950); }
 .minus { color: var(--vscode-gitDecoration-deletedResourceForeground, #f85149); }
-/* In a narrow view the toolbars wrap onto two rows and need the extra room. */
-@media (max-width: 640px) {
-    body.has-diff #main { min-height: 420px; }
-    #diff { min-height: 180px; }
+/* A narrow list gives its width to the description; below the table's minimum
+ * it scrolls sideways rather than dropping a column. */
+@container (max-width: 520px) {
+    th, td { padding-left: 8px; padding-right: 8px; }
+    th.col-time { width: 146px; } th.col-type, th.col-version { width: 68px; } th.col-author { width: 72px; } th.col-compare { width: 46px; }
 }
