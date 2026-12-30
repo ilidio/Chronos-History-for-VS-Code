@@ -355,9 +355,18 @@
         row = row || scroller.querySelector('.added, .removed');
         if (!row) return;
         row.classList.add('diff-target');
-        // Only the diff scrolls: scrollIntoView would also move the page, which
-        // scrolls itself when the panel is short.
+        // scrollIntoView would also move the page, which scrolls itself when the
+        // panel is short, so the diff is scrolled on its own.
         scroller.scrollTop += row.getBoundingClientRect().top - scroller.getBoundingClientRect().top - scroller.clientHeight / 2;
+        bringDiffOnScreen(row);
+    }
+
+    /** Moves the page only when the row is off screen, and never past the diff's header. */
+    function bringDiffOnScreen(row) {
+        const page = document.scrollingElement || document.documentElement;
+        const at = row.getBoundingClientRect(), diff = $('diff').getBoundingClientRect();
+        if (at.top < 0) page.scrollTop += diff.top;
+        else if (at.bottom > page.clientHeight) page.scrollTop += Math.min(diff.top, diff.bottom - page.clientHeight);
     }
 
     function showDiff(data) {

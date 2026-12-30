@@ -244,8 +244,8 @@ async function testLocalButtons(kind, jetBrains) {
     check(page.errors.length === 0, 'no script errors ' + page.errors.map(String).join());
 }
 
-// The page scrolls when the panel is short, so showing a diff must move only the
-// diff: scrollIntoView would drag the toolbar out of sight.
+// The page scrolls when the panel is short. Showing a diff must leave it alone
+// while the change is on screen, and bring the change into view when it is not.
 async function testDiffScrollStaysInside() {
     console.log('\n[diff scroll]');
     const { page, resolve } = panelView(recordingActions().actions);
@@ -257,6 +257,23 @@ async function testDiffScrollStaysInside() {
     page.window.dispatchEvent(new page.window.MessageEvent('message', { data }));
     check(!!page.$('.diff-target'), 'the first change is marked');
     check(pageScrolls === 0, 'showing a diff does not scroll the page');
+
+    // jsdom has no layout, so the positions are given: a 220px panel.
+    const root = page.document.scrollingElement || page.document.documentElement;
+    Object.defineProperty(root, 'clientHeight', { value: 220, configurable: true });
+    const place = (diff, row) => {
+        page.window.Element.prototype.getBoundingClientRect = function () {
+            const [top, bottom] = this.id === 'diff' ? diff : this.classList.contains('diff-target') ? row : [0, 0];
+            return { top, bottom, left: 0, right: 0, width: 0, height: bottom - top };
+        };
+        root.scrollTop = 200;
+        page.window.dispatchEvent(new page.window.MessageEvent('message', { data }));
+        return root.scrollTop - 200;
+    };
+    check(place([80, 210], [150, 170]) === 0, 'the page stays put when the change is on screen');
+    check(place([230, 360], [310, 330]) === 140, 'a diff below the fold is brought into view');
+    check(place([230, 700], [500, 520]) === 230, 'but never past its own header');
+    check(place([-150, -20], [-60, -40]) === -150, 'a diff above the fold is brought back');
 }
 
 async function testGit(kind) {
